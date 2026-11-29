@@ -1261,6 +1261,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
+            persistent_disk: false,
         });
         assert_eq!(build_user_config(&config), Some("1000:1000".to_string()));
     }
@@ -1281,6 +1282,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
+            persistent_disk: false,
         });
         assert_eq!(build_user_config(&config), Some("1000".to_string()));
     }
@@ -1348,6 +1350,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: Some(120),
             restart_interval: None,
+            persistent_disk: false,
         });
         assert_eq!(get_stop_timeout(&config), Some(120));
     }
@@ -1364,6 +1367,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
+            persistent_disk: false,
         });
         assert_eq!(get_stop_timeout(&config), None);
         assert_eq!(get_stop_timeout(&None), None);
@@ -1385,6 +1389,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
+            persistent_disk: false,
         });
         assert_eq!(get_privileged_config(&config), Some(true));
     }

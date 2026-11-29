@@ -136,6 +136,10 @@ struct DeploymentConfig {
     /// written: the server parses and validates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restart_interval: Option<String>,
+
+    /// VM runtimes only: boot on the image itself and keep it across instances.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    persistent_disk: bool,
 }
 
 /// Numeric uid/gid the container runs as (forwarded to Docker's `User`).

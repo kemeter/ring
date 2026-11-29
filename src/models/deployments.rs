@@ -242,6 +242,12 @@ pub(crate) struct DeploymentConfig {
     /// instances run until they stop on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) restart_interval: Option<String>,
+    /// VM runtimes only: boot on `image` itself instead of a private copy, and
+    /// keep it when the instance goes, so the guest's writes survive a stop, a
+    /// crash or a redeploy. One instance at a time can use the disk. Skipped
+    /// from serialization when `false`, like `use_host_auth`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) persistent_disk: bool,
 }
 
 /// Shortest `restart_interval` accepted: anything tighter is a restart loop

@@ -16,6 +16,7 @@ pub(crate) mod lifecycle_trait;
 #[cfg(test)]
 pub(crate) mod mock;
 pub(crate) mod net_slots;
+pub(crate) mod persistent_disk;
 pub(crate) mod port_forwarder;
 pub(crate) mod reconnecting;
 pub(crate) mod resources;

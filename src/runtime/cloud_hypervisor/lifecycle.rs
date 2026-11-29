@@ -453,7 +453,15 @@ impl CloudHypervisorLifecycle {
         let admission = crate::hypervisor::resources::check_host_memory(deployment)?;
 
         let instance_image = self.instance_image_path(instance_id);
-        if !instance_image.exists() {
+        let persistent = deployment
+            .config
+            .as_ref()
+            .is_some_and(|c| c.persistent_disk);
+        if persistent {
+            // The VM boots on the image itself, through a link that teardown
+            // removes without touching the disk.
+            crate::hypervisor::persistent_disk::attach(&base_image, &instance_image, ".raw")?;
+        } else if !instance_image.exists() {
             let output = Command::new("cp")
                 .args([
                     "--sparse=always",
@@ -642,14 +650,19 @@ impl CloudHypervisorLifecycle {
             });
 
         // Build the disk list. The main rootfs is always there. A cidata ISO
-        // is attached whenever there's something for cloud-init to do —
-        // env vars, virtio-fs mounts, or a static network config.
+        // is attached whenever there's something for cloud-init to do (env
+        // vars, virtio-fs mounts, a static network config) and on every boot
+        // of a persistent disk (see `seed_needed`).
         let mut disks = vec![DiskConfig {
             path: Self::path_str(&instance_image)?.to_string(),
             readonly: Some(false),
             image_type: None,
         }];
-        if !deployment.environment.is_empty() || !guest_mounts.is_empty() || guest_net.is_some() {
+        if crate::hypervisor::cloud_init::seed_needed(
+            deployment,
+            !guest_mounts.is_empty(),
+            guest_net.is_some(),
+        ) {
             let socket_dir = PathBuf::from(&self.config.socket_dir);
             let iso_path = crate::hypervisor::cloud_init::build_cidata_iso(
                 instance_id,

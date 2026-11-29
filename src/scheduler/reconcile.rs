@@ -535,6 +535,11 @@ async fn scale(
             let (reason, event_reason, message) = create_error_outcome(&err, deployment);
             error!("[{}] {}: {}", deployment.id, event_reason, err);
             let failure = match classify_create_error(&err) {
+                // Waiting for the previous VM to release a persistent disk is
+                // not a failure of this deployment, like waiting for memory.
+                _ if matches!(err, crate::hypervisor::error::RuntimeError::DiskInUse(..)) => {
+                    StartFailure::NoCapacity
+                }
                 Disposition::Terminal(
                     Reason::ConfigMissing | Reason::SpecRejected | Reason::Error,
                 ) => StartFailure::NeedsOperator,
@@ -1021,6 +1026,34 @@ mod tests {
 
     /// A host short on memory is not the deployment failing: however long it
     /// lasts, it never uses up `max_attempts`, and it is said once.
+    #[tokio::test]
+    async fn waiting_for_a_persistent_disk_never_uses_up_max_attempts() {
+        let driver = FakeDriver::default();
+        let policy = RestartPolicy {
+            on_exhaustion: OnExhaustion::Fail,
+            max_attempts: 2,
+            ..Default::default()
+        };
+        let mut state = RestartState::default();
+        let mut d = worker(1);
+        d.set_status(DeploymentStatus::Pending);
+        for i in 0..5 {
+            driver.fail_starts_with(RuntimeError::DiskInUse(
+                "/var/lib/disks/db.raw".to_string(),
+                "old-instance".to_string(),
+            ));
+            d = pass(&driver, &policy, d, &mut state, now() + secs(1000 * i)).await;
+        }
+
+        assert_ne!(d.status, DeploymentStatus::Failed);
+        assert_eq!(d.restart_count, 0);
+
+        // The previous VM let the disk go: it starts, with its budget whole.
+        d = pass(&driver, &policy, d, &mut state, now() + secs(6000)).await;
+        assert_eq!(d.restart_count, 0);
+        assert_ne!(d.status, DeploymentStatus::Failed);
+    }
+
     #[tokio::test]
     async fn memory_refusals_never_use_up_max_attempts() {
         let driver = FakeDriver::default();

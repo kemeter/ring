@@ -3231,6 +3231,7 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: Some(restart_interval.to_string()),
+            persistent_disk: false,
         });
         deployment
     }
