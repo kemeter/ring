@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Breaking
+- **A VM's image must lie under `[server.admission] allowed_host_paths` below the `privileged` level.** Any namespace could boot a VM on any host file Ring could read, a copy of another namespace's disk included. Namespaces running a VM on the server default level are set to `privileged` on upgrade. See `UPGRADE.md`
 - **The API listens on `127.0.0.1` by default.** It used to listen on the context's `host`, which `ring init` set to the machine's LAN IP, exposing plain-HTTP API to the network. The new `[server] bind` setting (or `RING_BIND`) chooses the address, and Ring warns when it listens beyond loopback. `ring init` now writes `127.0.0.1` as the context's `host`. See `UPGRADE.md`
 - **A namespace refuses deployments that reach the host by default.** Each namespace has a security level, after Kubernetes' Pod Security Standards: `privileged` allows everything, `baseline` refuses privileged containers, host networking and `bind` volumes, and `restricted` also refuses containers running as root. Namespaces follow `[server.admission] default`, `baseline` unless set. The level is checked on `POST /deployments` and before each new instance. Namespaces already running such a deployment are set to `privileged` on upgrade. See `UPGRADE.md`
 
@@ -39,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ring uses rustls for HTTPS instead of the system's OpenSSL, and still trusts the system's certificate authorities. The binary no longer links `libssl`, so one built on a machine with a different OpenSSL version runs anywhere, and building it no longer needs the OpenSSL headers
 
 ### Security
+- A named volume whose name held a `/` or `..` reached outside the namespace's volume directory on Cloud Hypervisor, Firecracker and containerd: the API now refuses it, and the runtimes refuse such a name already stored
+- The VM environment, secrets included, was also written in clear to `/etc/profile.d/ring-env.sh`, readable by every user of the guest. The profile now loads `/etc/ring/env` (mode 0600) only when the shell may read it
+- A mount destination with a quote or a backslash could break out of its field in the generated cloud-config. Values are now escaped, and a destination must be an absolute path without control characters
+- A VM start cut short by the apply timeout could leave the cloud-init seed staging, user-data in clear, in the socket directory. Seeds are built under a temporary name and their leftovers are removed with the instance
 - A token whose stored namespace list could not be read was let into every namespace, since an empty list means unrestricted. It is now granted nothing, as a token with an unreadable expiry already was
 - A deployment could mount another namespace's named volume on Docker and Podman, and read or write its data, just by naming it: volume names are shared by the whole host. A volume Ring created for one namespace is now refused to the others (`spec_rejected`)
 - A token limited to namespaces could mint a stream ticket for a deployment outside them and open its logs or a shell with it, since a ticket is not checked against namespaces when used. `POST /auth/stream-ticket` now authorises the stream it opens: the scope it needs and the deployment's namespace

@@ -313,7 +313,9 @@ Environment values support two forms:
 | `config.persistent_disk` needs `replicas: 1` and no `autoscale`               | `deployment.replicas.persistent_disk_conflict` / `deployment.autoscale.persistent_disk_conflict` |
 | `config.persistent_disk` refuses a disk another active VM deployment uses     | `deployment.image.persistent_disk_in_use`                  |
 | `config.persistent_disk` refuses a squashfs image on firecracker              | `deployment.image.persistent_disk_read_only`               |
-| `config.persistent_disk` below `privileged` needs a disk under `allowed_host_paths` | `deployment.config.persistent_disk.forbidden`          |
+| A VM `image` below `privileged` must lie under `allowed_host_paths` (real path) | `deployment.image.forbidden`                         |
+| `volumes[i].source` of a named volume must be a volume name (no `/`, no `..`) | `invalid_volume_name`                                       |
+| `volumes[i].destination` must be an absolute path without control characters | `invalid_destination`                                       |
 | `config.cloud_init` is cloud-hypervisor/firecracker-only, and not on a firecracker squashfs image | `deployment.config.cloud_init.runtime_unsupported` |
 | `config.cloud_init.hostname` must be a hostname                               | `deployment.config.cloud_init.hostname.invalid`            |
 | `config.cloud_init` keys must be valid public keys on one line, at most 64, 256 KiB in all | `deployment.config.cloud_init.ssh_authorized_keys.invalid` / `.too_many` / `.too_large` |

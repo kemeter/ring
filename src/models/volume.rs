@@ -123,6 +123,16 @@ pub async fn create_live_config(
     Ok(path)
 }
 
+/// Whether `name` is a valid named-volume name: the shape `POST /volumes`
+/// accepts, a single path component that cannot climb out of its directory.
+pub(crate) fn is_volume_name(name: &str) -> bool {
+    use crate::api::action::volume::validation::{
+        VOLUME_NAME_MAX, VOLUME_NAME_MIN, VOLUME_NAME_PATTERN,
+    };
+    (VOLUME_NAME_MIN..=VOLUME_NAME_MAX).contains(&(name.len() as u64))
+        && VOLUME_NAME_PATTERN.is_match(name)
+}
+
 pub fn resolve_volumes(
     volumes_json: &str,
     configs: &HashMap<String, Config>,
@@ -145,6 +155,16 @@ pub fn resolve_volumes(
             }
             "volume" => {
                 let name = volume.source.ok_or("Named volume requires a source")?;
+                // The name becomes a path component on the host (a directory
+                // or image under the namespace's volume directory): one with a
+                // `/` or `..` would reach outside it. The API refuses those;
+                // this also covers deployments stored before it did.
+                if !is_volume_name(&name) {
+                    return Err(format!(
+                        "named volume '{}' is not a valid volume name",
+                        name
+                    ));
+                }
                 ResolvedMount::Named {
                     name,
                     destination: volume.destination,
@@ -514,5 +534,24 @@ mod tests {
         assert_eq!(signal, ReloadSignal::Usr2);
         assert_eq!(signal.as_str(), "SIGUSR2");
         assert!(serde_json::from_str::<ReloadSignal>(r#""SIGKILL""#).is_err());
+    }
+
+    #[test]
+    fn a_stored_named_volume_that_climbs_out_is_refused_at_resolution() {
+        for name in ["../../../etc", "a/b", ".."] {
+            let volumes = serde_json::json!([{
+                "type": "volume", "source": name, "destination": "/data",
+                "driver": "local", "permission": "rw"
+            }])
+            .to_string();
+            let result = resolve_volumes(&volumes, &HashMap::new(), &HashMap::new());
+            assert!(result.is_err(), "{name}: {result:?}");
+        }
+        let ok = serde_json::json!([{
+            "type": "volume", "source": "data", "destination": "/data",
+            "driver": "local", "permission": "rw"
+        }])
+        .to_string();
+        assert!(resolve_volumes(&ok, &HashMap::new(), &HashMap::new()).is_ok());
     }
 }

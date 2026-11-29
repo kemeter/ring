@@ -22,6 +22,21 @@ The upgrade sets every namespace that holds such a deployment to `privileged`, s
 default = "privileged"
 ```
 
+### VM images
+
+A Cloud Hypervisor or Firecracker deployment boots on a file of the host, which any namespace could pick, down to another namespace's disk. Below the `privileged` level, a VM's `image` must now lie under `[server.admission] allowed_host_paths` (its real path, links resolved). The upgrade sets to `privileged` every namespace running a VM that follows the server default, so nothing stops; a namespace whose level you set yourself keeps it, and its VMs stop starting until their images are allowed.
+
+Keep your VM images in a directory of their own, allow it, and lower the pinned namespaces:
+
+```toml
+[server.admission]
+allowed_host_paths = ["/var/lib/ring/images"]
+```
+
+```bash
+ring namespace update <namespace> --security-level baseline
+```
+
 ### containerd named volumes
 
 On containerd, a named volume is now a directory per namespace, `/var/lib/ring/volumes/<namespace>/<name>`, which Ring creates. It used to be `/var/lib/ring/volumes/<name>`, shared by every namespace naming it, and Ring never created it: a deployment mounting one only started once the directory was made by hand. If you made such directories, move each one under the namespace of the deployments that mount it before upgrading:

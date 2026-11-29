@@ -1021,6 +1021,10 @@ impl FirecrackerLifecycle {
         let _ = std::fs::remove_file(self.rootfs_path(instance_id));
         let _ = std::fs::remove_file(self.cidata_path(instance_id));
         let _ = std::fs::remove_file(self.guest_config_path(instance_id));
+        crate::hypervisor::cloud_init::remove_seed_leftovers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
         let console_log = self.console_log_path(instance_id);
         let _ = std::fs::remove_file(&console_log);
         // Sweep any rotated backups (`<id>.console.log.1`, `.2`, ...) the

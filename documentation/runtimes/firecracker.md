@@ -73,6 +73,15 @@ Before any of that, the deployment's memory ask is admitted against the host's a
 
 A stock cloud image has no password: cloud-init creates its users at first boot. Give the guest a hostname, SSH keys for its default user, extra users and a cloud-config of your own with `config.cloud_init`, and publish port 22 to reach it. A stock cloud-init only reads a vfat seed: set `cidata_format = "vfat"` under `[server.runtime.firecracker]` when the guest kernel has vfat. A squashfs image boots without cloud-init, so `cloud_init` is refused there. See [`cloud_init`](/documentation/reference/manifest#cloud_init-log-in-to-a-vm).
 
+## Where images may live
+
+A VM boots on a file of the host. Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), its real path must lie under `[server.admission] allowed_host_paths`, the directories the platform keeps images in; otherwise a deployment could boot a copy of another namespace's disk.
+
+```toml
+[server.admission]
+allowed_host_paths = ["/var/lib/ring/images"]
+```
+
 ## Persistent disk
 
 Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it. The image must be ext4: a squashfs is read-only and is refused.

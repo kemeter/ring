@@ -924,7 +924,10 @@ impl CloudHypervisorLifecycle {
                 ".cidata.iso",
                 ".vsock",
                 ".shares",
-            ] {
+            ]
+            .into_iter()
+            .chain(crate::hypervisor::cloud_init::SEED_LEFTOVER_SUFFIXES)
+            {
                 if let Some(id) = stripped_rotation.strip_suffix(suffix) {
                     seen_ids.insert(id.to_string());
                     break;
@@ -954,6 +957,10 @@ impl CloudHypervisorLifecycle {
         if let Err(e) = tokio::fs::remove_file(&cidata_iso).await {
             debug!("Failed to remove cidata ISO {:?}: {}", cidata_iso, e);
         }
+        crate::hypervisor::cloud_init::remove_seed_leftovers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
 
         let console_log = self.console_log_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&console_log).await {

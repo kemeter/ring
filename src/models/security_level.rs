@@ -191,23 +191,30 @@ pub(crate) fn breaches(
         });
     }
 
-    // A persistent disk gives the guest write access to a host file or device,
-    // like a bind volume. Its real path is checked, so a link under an allowed
+    // A VM boots on a host file: a private copy of it, or the file itself with
+    // a persistent disk. Either way the guest reads (and with a persistent
+    // disk writes) that file, like a bind volume, so it must lie under the
+    // allowed host paths. Its real path is checked, so a link under an allowed
     // path cannot lead elsewhere.
-    if deployment
-        .config
-        .as_ref()
-        .is_some_and(|c| c.persistent_disk)
-    {
+    if !runs_on_the_host_kernel(&deployment.runtime) {
         let real = std::fs::canonicalize(&deployment.image)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| deployment.image.clone());
         if !allowed_host_paths.iter().any(|prefix| prefix.holds(&real)) {
+            let what = if deployment
+                .config
+                .as_ref()
+                .is_some_and(|c| c.persistent_disk)
+            {
+                "boots on and writes a file of the host (persistent disk)"
+            } else {
+                "boots on a copy of a file of the host"
+            };
             breaches.push(Breach {
-                field: "config.persistent_disk".to_string(),
-                code: "deployment.config.persistent_disk.forbidden",
+                field: "image".to_string(),
+                code: "deployment.image.forbidden",
                 message: format!(
-                    "a persistent disk gives the VM write access to a file of the host, which the {level} level of namespace '{}' does not allow outside the allowed host paths",
+                    "a VM {what}, which the {level} level of namespace '{}' allows only under the allowed host paths",
                     deployment.namespace
                 ),
             });
@@ -364,9 +371,33 @@ mod tests {
     fn restricted_leaves_the_user_of_a_virtual_machine_alone() {
         let vm = Deployment {
             runtime: "cloud-hypervisor".to_string(),
+            image: "/var/lib/ring/images/vm.raw".to_string(),
             ..deployment()
         };
-        assert!(codes(&vm, SecurityLevel::Restricted).is_empty());
+        let images = allowed(&["/var/lib/ring/images"]);
+        assert!(breaches(&vm, SecurityLevel::Restricted, &images).is_empty());
+    }
+
+    #[test]
+    fn a_vm_image_is_refused_outside_the_allowed_host_paths() {
+        let images = allowed(&["/var/lib/ring/images"]);
+        for runtime in ["cloud-hypervisor", "firecracker"] {
+            let vm = Deployment {
+                runtime: runtime.to_string(),
+                image: "/srv/tenant-b/disk.raw".to_string(),
+                ..deployment()
+            };
+            for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
+                let found: Vec<_> = breaches(&vm, level, &images)
+                    .into_iter()
+                    .map(|b| b.code)
+                    .collect();
+                assert_eq!(found, ["deployment.image.forbidden"], "{runtime} {level}");
+            }
+            assert!(breaches(&vm, SecurityLevel::Privileged, &[]).is_empty());
+        }
+        // A container image is a registry reference, not a host file.
+        assert!(breaches(&deployment(), SecurityLevel::Baseline, &[]).is_empty());
     }
 
     fn binding(source: &str) -> Deployment {
@@ -409,7 +440,7 @@ mod tests {
                 .map(|b| b.code)
                 .collect();
             assert!(
-                found.contains(&"deployment.config.persistent_disk.forbidden"),
+                found.contains(&"deployment.image.forbidden"),
                 "{level}: {found:?}"
             );
             assert!(
@@ -443,10 +474,7 @@ mod tests {
         .map(|b| b.code)
         .collect();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            found.contains(&"deployment.config.persistent_disk.forbidden"),
-            "{found:?}"
-        );
+        assert!(found.contains(&"deployment.image.forbidden"), "{found:?}");
     }
 
     #[test]
