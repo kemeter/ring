@@ -242,6 +242,25 @@ async fn build_ext4_cidata(img_str: &str, staging: &Path) -> Result<(), RuntimeE
     Ok(())
 }
 
+/// Whether a VM needs a cloud-init seed: when there is something to configure
+/// (environment, mounts, a static network), and always on a persistent disk,
+/// where the files a previous boot wrote (`/etc/ring/env`, the profile script)
+/// are still there and must be rewritten, emptied if the manifest no longer
+/// sets anything, so a removed variable or secret does not live on.
+pub(crate) fn seed_needed(
+    deployment: &crate::models::deployments::Deployment,
+    has_mounts: bool,
+    has_network: bool,
+) -> bool {
+    !deployment.environment.is_empty()
+        || has_mounts
+        || has_network
+        || deployment
+            .config
+            .as_ref()
+            .is_some_and(|c| c.persistent_disk)
+}
+
 fn render_meta_data(instance_id: &str) -> String {
     // instance-id is the only mandatory NoCloud field. local-hostname is a
     // nice-to-have so that `hostname` inside the VM matches the Ring instance.
@@ -510,6 +529,23 @@ mod tests {
             return true;
         }
         false
+    }
+
+    #[test]
+    fn a_persistent_disk_is_always_seeded_so_removed_variables_are_cleared() {
+        let plain = empty_deployment("plain");
+        assert!(!seed_needed(&plain, false, false));
+
+        let mut persistent = empty_deployment("persistent");
+        persistent.config = Some(crate::models::deployments::DeploymentConfig {
+            persistent_disk: true,
+            ..serde_json::from_str("{}").unwrap()
+        });
+        assert!(seed_needed(&persistent, false, false));
+
+        // Seeded with no variable, the env file is written empty.
+        let yaml = render_user_data(&[], &[], None);
+        assert!(yaml.contains("/etc/ring/env"), "{yaml}");
     }
 
     fn empty_deployment(id: &str) -> crate::models::deployments::Deployment {

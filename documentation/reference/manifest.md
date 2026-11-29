@@ -511,7 +511,7 @@ See [how-to: configure health checks](/documentation/how-to/configure-health-che
 
 Runtime-level configuration: image pull policy, registry credentials.
 
-> **Container runtimes only.** Every field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor, the entire block is silently ignored: there is no image to pull, and the disk image at `image:` is read from the local filesystem.
+> **Container runtimes, except `persistent_disk`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk` is their only field.
 
 ```yaml
 config:
@@ -533,6 +533,7 @@ config:
 | `user.privileged` | Boolean. If `true`, the container is started with `HostConfig.Privileged = true`. Default `false`. Refused unless the namespace's [security level](/documentation/concepts/namespace-security-levels) is `privileged`. |
 | `stop_timeout` | Seconds an instance is given to exit after the stop signal before it is killed. Default: the runtime's own (10s). Docker, Podman and containerd. See below. |
 | `restart_interval` | Age after which Ring replaces an instance, one at a time, e.g. `24h` or `1h30m`. At least `5m`, at most `365d`. Workers on `docker`, `podman` and `containerd`. See below. |
+| `persistent_disk` | `true` to boot the VM on `image` itself instead of a private copy, and keep it when the instance goes. One instance at a time. `cloud-hypervisor` and `firecracker`. See below. |
 
 On Docker and Podman, an image pull runs in the background. A start waits up to 2 seconds for it; a longer pull leaves the deployment `pending`, with an `image_pull_started` event, and the start goes ahead on the pass after it ends. A slow or unreachable registry therefore never holds up the other deployments. A pull still running after 10 minutes is reported as failed (`image_pull`).
 
@@ -555,6 +556,28 @@ Two limits are enforced at apply time:
 
 - It must be shorter than the scheduler's apply timeout (`RING_APPLY_TIMEOUT`, 300s by default). An apply that times out is abandoned, and Ring would move on to the replacement while the old instance is still shutting down.
 - It is refused on runtimes that do not carry a per-instance grace period (cloud-hypervisor, firecracker), rather than accepted and ignored.
+
+### `persistent_disk`: keep a VM's disk
+
+A VM normally boots on a private copy of `image`, made when the instance starts and removed with it: whatever the guest wrote is gone after a crash, a redeploy or a scale to zero. With `persistent_disk`, the VM boots on `image` itself, so its writes land in that file and stay there.
+
+```yaml
+deployments:
+  db:
+    runtime: cloud-hypervisor
+    image: /var/lib/ring/disks/db.raw
+    config:
+      persistent_disk: true
+```
+
+- Ring never copies or deletes the disk. Removing an instance or the deployment leaves it in place; deleting it is up to you.
+- One VM uses a disk at a time. `replicas` must be `1` and `autoscale` is refused. Another VM deployment on the same disk is refused, whether it would boot on it or copy it, since a copy taken while a VM writes the disk is inconsistent; the disk is recognised through any path, hard link or device name. A redeploy replaces the running VM instead of rolling, also when it turns `persistent_disk` off (the old VM stops before the new one boots, a brief downtime, with a `force_replace` event naming the reason). An instance that would start while another still holds the disk waits for it (`disk_in_use`), without using up its restart attempts.
+- `image` can be a regular file or a block device (a zvol, an LVM volume), outside Ring's `socket_dir`. On Firecracker it must be an ext4 image: a squashfs is read-only and is refused.
+- The VM can write the disk, so a namespace below the `privileged` [security level](/documentation/concepts/namespace-security-levels) only accepts a disk whose real path lies under `[server.admission] allowed_host_paths`.
+- The environment is rewritten at every boot, so a variable removed from the manifest is removed from the guest too.
+- `environment` and volumes still work: cloud-init runs at each boot from its own disk.
+
+Refused on the container runtimes, which keep data in [volumes](#volumes).
 
 ### `restart_interval`: replace instances on a schedule
 

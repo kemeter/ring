@@ -68,6 +68,8 @@ pub(crate) fn classify_create_error(err: &RuntimeError) -> Disposition {
         }
         // Transient: another process holds the port; it may be released.
         RuntimeError::PortAlreadyInUse(_) => Disposition::Retry,
+        // Transient: the instance holding the disk is being torn down.
+        RuntimeError::DiskInUse(..) => Disposition::Retry,
         // Transient/unknown: worth a retry.
         RuntimeError::VmStartFailed(_)
         | RuntimeError::StatsFetchFailed(_)
@@ -163,6 +165,14 @@ pub(crate) fn create_error_outcome(
             Reason::Error,
             "port_allocation_failed",
             format!("Port {} is already allocated", port),
+        ),
+        RuntimeError::DiskInUse(disk, instance) => (
+            Reason::FileSystem,
+            "disk_in_use",
+            format!(
+                "Persistent disk '{}' is still attached to instance {}; the start waits for it to stop",
+                disk, instance
+            ),
         ),
         RuntimeError::Io(e) => (
             Reason::FileSystem,

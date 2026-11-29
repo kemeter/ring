@@ -37,6 +37,11 @@ pub enum RuntimeError {
     /// would silently never be reachable.
     #[error("port {0} is already allocated")]
     PortAlreadyInUse(u16),
+    /// A persistent disk is still attached to another instance, typically the
+    /// one a redeploy replaces and that has not finished stopping. Two VMs on
+    /// one disk would corrupt it, so the start waits for the next pass.
+    #[error("disk {0} is in use by instance {1}")]
+    DiskInUse(String, String),
     /// Permanent (best-effort): the host doesn't have enough free memory to
     /// honour the deployment's requested/limited memory at boot time. Retrying
     /// on the next scheduler tick won't help — the memory isn't coming back on

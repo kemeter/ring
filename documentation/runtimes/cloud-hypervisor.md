@@ -139,6 +139,18 @@ What Ring does:
 3. Boots the VM via Cloud Hypervisor's HTTP API
 4. Reconciles from the instance disks in `socket_dir` (no event stream from CH, so crash detection is bounded by the scheduler tick). A VM whose `cloud-hypervisor` process exits, or whose guest powers off, has ended: it is restarted on the [restart policy](/documentation/concepts/reconciliation#restart-policy)'s backoff curve, like a crashed container
 
+## Persistent disk
+
+Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it.
+
+```yaml
+image: /var/lib/ring/disks/db.raw
+config:
+  persistent_disk: true
+```
+
+One VM uses the disk at a time, so the deployment keeps one replica and is recreated rather than rolled on a redeploy. See [`persistent_disk`](/documentation/reference/manifest#persistent_disk-keep-a-vms-disk).
+
 ## Environment variables (cloud-init)
 
 `environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive. At boot, cloud-init writes:

@@ -12,4 +12,5 @@ mod guest_config;
 mod initramfs;
 mod lifecycle;
 
+pub(crate) use initramfs::is_squashfs;
 pub(crate) use lifecycle::{FirecrackerLifecycle, FirecrackerRuntimeConfig};

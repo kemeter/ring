@@ -69,6 +69,18 @@ What Ring does: copies the rootfs per instance (or, for a squashfs image, adds a
 
 Before any of that, the deployment's memory ask is admitted against the host's available memory. A microVM reserves its whole RAM at boot, so an over-ask would otherwise die on an opaque allocation failure — and only after a full rootfs copy. The check reads `resources.requests.memory`, falling back to `resources.limits.memory`; a deployment declaring neither is not gated. A refusal backs off with the `insufficient_resources` reason and is checked again within the restart policy's `base`, since memory gets freed, without counting as a restart; each retry is checked again before any rootfs copy or VM spawn.
 
+## Persistent disk
+
+Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it. The image must be ext4: a squashfs is read-only and is refused.
+
+```yaml
+image: /var/lib/ring/disks/db.ext4
+config:
+  persistent_disk: true
+```
+
+One VM uses the disk at a time, so the deployment keeps one replica and is recreated rather than rolled on a redeploy. See [`persistent_disk`](/documentation/reference/manifest#persistent_disk-keep-a-vms-disk).
+
 ## Squashfs images
 
 An ext4 image is copied in full for every microVM: ten replicas of a 300 MB image take 3 GB of disk, and each copy is made before its VM boots. A **squashfs** image is shared instead. Ring attaches it read-only to every microVM of the deployment and gives each one its own writable ext4 layer, stacked over it with overlayfs. The layer is sparse, so it only takes the space the guest actually writes to it, and it is removed with its instance.

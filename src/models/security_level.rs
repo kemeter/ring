@@ -191,6 +191,29 @@ pub(crate) fn breaches(
         });
     }
 
+    // A persistent disk gives the guest write access to a host file or device,
+    // like a bind volume. Its real path is checked, so a link under an allowed
+    // path cannot lead elsewhere.
+    if deployment
+        .config
+        .as_ref()
+        .is_some_and(|c| c.persistent_disk)
+    {
+        let real = std::fs::canonicalize(&deployment.image)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| deployment.image.clone());
+        if !allowed_host_paths.iter().any(|prefix| prefix.holds(&real)) {
+            breaches.push(Breach {
+                field: "config.persistent_disk".to_string(),
+                code: "deployment.config.persistent_disk.forbidden",
+                message: format!(
+                    "a persistent disk gives the VM write access to a file of the host, which the {level} level of namespace '{}' does not allow outside the allowed host paths",
+                    deployment.namespace
+                ),
+            });
+        }
+    }
+
     if level == SecurityLevel::Restricted && runs_on_the_host_kernel(&deployment.runtime) {
         match user.and_then(|u| u.id) {
             Some(0) => breaches.push(Breach {
@@ -362,6 +385,68 @@ mod tests {
             .iter()
             .map(|p| HostPathPrefix::try_from(p.to_string()).unwrap())
             .collect()
+    }
+
+    fn persistent_vm(image: &str) -> Deployment {
+        let mut d = Deployment {
+            runtime: "cloud-hypervisor".to_string(),
+            image: image.to_string(),
+            ..deployment()
+        };
+        d.config = Some(crate::models::deployments::DeploymentConfig {
+            persistent_disk: true,
+            ..serde_json::from_str("{}").unwrap()
+        });
+        d
+    }
+
+    #[test]
+    fn a_persistent_disk_is_refused_outside_the_allowed_host_paths() {
+        let disks = allowed(&["/var/lib/ring/disks"]);
+        for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
+            let found: Vec<_> = breaches(&persistent_vm("/etc/shadow"), level, &disks)
+                .into_iter()
+                .map(|b| b.code)
+                .collect();
+            assert!(
+                found.contains(&"deployment.config.persistent_disk.forbidden"),
+                "{level}: {found:?}"
+            );
+            assert!(
+                breaches(&persistent_vm("/var/lib/ring/disks/db.raw"), level, &disks).is_empty()
+            );
+        }
+        assert!(
+            breaches(
+                &persistent_vm("/etc/shadow"),
+                SecurityLevel::Privileged,
+                &[]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_link_under_an_allowed_path_to_a_host_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ring-pdisk-level-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("disks")).unwrap();
+        std::fs::write(dir.join("outside.raw"), b"host file").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside.raw"), dir.join("disks/db.raw")).unwrap();
+        let disks = allowed(&[dir.join("disks").to_str().unwrap()]);
+
+        let found: Vec<_> = breaches(
+            &persistent_vm(dir.join("disks/db.raw").to_str().unwrap()),
+            SecurityLevel::Baseline,
+            &disks,
+        )
+        .into_iter()
+        .map(|b| b.code)
+        .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            found.contains(&"deployment.config.persistent_disk.forbidden"),
+            "{found:?}"
+        );
     }
 
     #[test]

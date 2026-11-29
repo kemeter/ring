@@ -492,7 +492,18 @@ impl FirecrackerLifecycle {
         // instance and removed with it.
         let rootfs_rw = self.rootfs_path(&instance_id);
 
-        let initrd = if super::initramfs::is_squashfs(Path::new(&deployment.image)) {
+        let persistent = deployment
+            .config
+            .as_ref()
+            .is_some_and(|c| c.persistent_disk);
+        let squashfs = super::initramfs::is_squashfs(Path::new(&deployment.image));
+        if persistent && squashfs {
+            return Err(RuntimeError::InstanceCreationFailed(format!(
+                "'{}' is a read-only squashfs image and cannot be a persistent disk: use an ext4 image",
+                deployment.image
+            )));
+        }
+        let initrd = if squashfs {
             // A squashfs is attached read-only and shared by every VM; each
             // gets a sparse ext4 layer on top, stacked by `ring-init` at boot.
             let initrd = super::initramfs::ensure(
@@ -515,6 +526,15 @@ impl FirecrackerLifecycle {
                 )));
             }
             Some(initrd)
+        } else if persistent {
+            // The VM boots on the image itself, through a link that teardown
+            // removes without touching the disk.
+            crate::hypervisor::persistent_disk::attach(
+                Path::new(&deployment.image),
+                Path::new(&rootfs_rw),
+                ".ext4",
+            )?;
+            None
         } else {
             // Firecracker mutates the rootfs in place; give each VM a private
             // copy so replicas and reboots don't share guest state.
@@ -858,9 +878,11 @@ impl FirecrackerLifecycle {
                 .await
                 .map_err(|e| e.to_string())?;
         } else if matches!(rootfs, RootDisks::Copy { .. })
-            && (!deployment.environment.is_empty()
-                || guest_net.is_some()
-                || !guest_mounts.is_empty())
+            && crate::hypervisor::cloud_init::seed_needed(
+                deployment,
+                !guest_mounts.is_empty(),
+                guest_net.is_some(),
+            )
         {
             let socket_dir = PathBuf::from(&self.config.socket_dir);
             let iso_path = crate::hypervisor::cloud_init::build_cidata_iso(

@@ -152,6 +152,10 @@ fn pad(out: &mut Vec<u8>) {
 pub(crate) fn is_squashfs(path: &Path) -> bool {
     use std::io::Read;
 
+    // Only a regular file is read: opening a FIFO would block.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
     let mut magic = [0u8; 4];
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut magic))

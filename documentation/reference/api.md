@@ -309,6 +309,11 @@ Environment values support two forms:
 | `volumes[i].type: bind` needs a `privileged` namespace                        | `deployment.volumes.bind.forbidden`                        |
 | A `restricted` namespace needs `config.user.id`, other than `0`, on a container runtime | `deployment.config.user.id.required` / `deployment.config.user.id.root_forbidden` |
 | `config.restart_interval` must be at least `5m`                               | `deployment.config.restart_interval.too_short`             |
+| `config.persistent_disk` is cloud-hypervisor/firecracker-only                 | `deployment.config.persistent_disk.runtime_unsupported`    |
+| `config.persistent_disk` needs `replicas: 1` and no `autoscale`               | `deployment.replicas.persistent_disk_conflict` / `deployment.autoscale.persistent_disk_conflict` |
+| `config.persistent_disk` refuses a disk another active VM deployment uses     | `deployment.image.persistent_disk_in_use`                  |
+| `config.persistent_disk` refuses a squashfs image on firecracker              | `deployment.image.persistent_disk_read_only`               |
+| `config.persistent_disk` below `privileged` needs a disk under `allowed_host_paths` | `deployment.config.persistent_disk.forbidden`          |
 | `config.restart_interval` is docker/podman/containerd-only                    | `deployment.config.restart_interval.runtime_unsupported`   |
 | `kind: job` cannot take a `config.restart_interval`                           | `deployment.config.restart_interval.job_unsupported`       |
 
