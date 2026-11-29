@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ring uses rustls for HTTPS instead of the system's OpenSSL, and still trusts the system's certificate authorities. The binary no longer links `libssl`, so one built on a machine with a different OpenSSL version runs anywhere, and building it no longer needs the OpenSSL headers
 
 ### Security
+- A Cloud Hypervisor VM with a volume made `GET /deployments` and the metrics endpoints hang until their 10 second timeout, for every user including admins: Ring mistook the VM's virtio-fs socket for its API socket and waited forever for an answer. Only API sockets are now taken for VMs, and every call to the Cloud Hypervisor API gives up after 30 seconds
+- A VM `image` that is a FIFO or another special file blocked the scheduler for up to the apply timeout on each attempt. Both VM runtimes now refuse anything but a regular file or a block device before reading it
 - A named volume whose name held a `/` or `..` reached outside the namespace's volume directory on Cloud Hypervisor, Firecracker and containerd: the API now refuses it, and the runtimes refuse such a name already stored
 - The VM environment, secrets included, was also written in clear to `/etc/profile.d/ring-env.sh`, readable by every user of the guest. The profile now loads `/etc/ring/env` (mode 0600) only when the shell may read it
 - A mount destination with a quote or a backslash could break out of its field in the generated cloud-config. Values are now escaped, and a destination must be an absolute path without control characters

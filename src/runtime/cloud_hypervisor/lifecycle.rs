@@ -101,6 +101,15 @@ impl CloudHypervisorRuntimeConfig {
     }
 }
 
+/// The instance a file of the socket directory belongs to, and what the file
+/// is: `ch-1234-abcd.virtiofs-0.sock` is `("ch-1234-abcd", ".virtiofs-0.sock")`.
+/// Instance ids hold no dot, so everything from the first dot on names the
+/// file's role.
+fn split_instance_file(name: &str) -> Option<(&str, &str)> {
+    let dot = name.find('.')?;
+    (dot > 0).then(|| name.split_at(dot))
+}
+
 pub struct CloudHypervisorLifecycle {
     config: CloudHypervisorRuntimeConfig,
     /// Live virtiofsd processes, keyed by VM instance id. The daemon stays
@@ -234,11 +243,13 @@ impl CloudHypervisorLifecycle {
 
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with(&prefix) || !name.ends_with(".sock") {
-                continue;
-            }
-
-            let instance_id = name.trim_end_matches(".sock").to_string();
+            // Only a VM's API socket, `<instance>.sock`: the instance's other
+            // sockets (`<instance>.virtiofs-N.sock`, the vsock) do not speak
+            // the Cloud Hypervisor API, and a request to them would hang.
+            let instance_id = match split_instance_file(&name) {
+                Some((id, ".sock")) if id.starts_with(&prefix) => id.to_string(),
+                _ => continue,
+            };
             let socket_str = match entry.path().to_str() {
                 Some(s) => s.to_string(),
                 None => continue,
@@ -433,6 +444,7 @@ impl CloudHypervisorLifecycle {
         if !base_image.exists() {
             return Err(RuntimeError::ImageNotFound(deployment.image.clone()));
         }
+        crate::hypervisor::persistent_disk::check_bootable(&base_image)?;
 
         // Pre-check every published port before doing any expensive work
         // (image copy, virtiofsd spawn, VM boot). Mirrors docker compose's
@@ -902,36 +914,11 @@ impl CloudHypervisorLifecycle {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            // Derive the instance_id by stripping the first suffix
-            // (`.raw`, `.console.log`, `.shares`, `.vsock`, `.sock`, etc.).
-            // Rotated console logs end in `.console.log.<N>` — strip the
-            // numeric tail before matching.
-            let stripped_rotation = match name.rfind('.') {
-                Some(idx) if name[idx + 1..].chars().all(|c| c.is_ascii_digit()) => {
-                    let head = &name[..idx];
-                    if head.ends_with(".console.log") {
-                        head
-                    } else {
-                        name.as_str()
-                    }
-                }
-                _ => name.as_str(),
-            };
-            for suffix in [
-                ".sock",
-                ".raw",
-                ".console.log",
-                ".cidata.iso",
-                ".vsock",
-                ".shares",
-            ]
-            .into_iter()
-            .chain(crate::hypervisor::cloud_init::SEED_LEFTOVER_SUFFIXES)
-            {
-                if let Some(id) = stripped_rotation.strip_suffix(suffix) {
-                    seen_ids.insert(id.to_string());
-                    break;
-                }
+            // Every file of an instance is named `<instance>.<what>`, the
+            // instance id holding no dot: a VM socket, its disk, console log
+            // and rotations, seed, vsock, shares, virtio-fs sockets.
+            if let Some((id, _)) = split_instance_file(&name) {
+                seen_ids.insert(id.to_string());
             }
         }
         for instance_id in seen_ids {
@@ -1018,9 +1005,7 @@ impl CloudHypervisorLifecycle {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            if let Some(id) = name
-                .strip_suffix(".raw")
-                .or_else(|| name.strip_suffix(".sock"))
+            if let Some((id, ".raw" | ".sock")) = split_instance_file(&name)
                 && !ids.iter().any(|known| known == id)
             {
                 ids.push(id.to_string());
@@ -1934,5 +1919,41 @@ mod tests {
 
         drop(live);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_a_vm_api_socket_names_an_instance() {
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.sock"),
+            Some(("ch-1234-abcd", ".sock"))
+        );
+        // A virtio-fs socket belongs to the instance but is not its API socket.
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.virtiofs-0.sock"),
+            Some(("ch-1234-abcd", ".virtiofs-0.sock"))
+        );
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.console.log.2"),
+            Some(("ch-1234-abcd", ".console.log.2"))
+        );
+        assert_eq!(split_instance_file("volumes"), None);
+        assert_eq!(split_instance_file(".hidden"), None);
+    }
+
+    #[tokio::test]
+    async fn the_scan_never_talks_to_a_virtiofs_socket() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        // A listener that accepts and never answers, like virtiofsd.
+        let path = dir.join("ch-deadbeef-1111.virtiofs-0.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+
+        let scanned = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lc.scan_instances("deadbeef", &[]),
+        )
+        .await
+        .expect("the scan must not hang on a virtio-fs socket");
+        assert!(scanned.is_empty(), "{scanned:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

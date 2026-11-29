@@ -469,6 +469,7 @@ impl FirecrackerLifecycle {
                 deployment.image
             )));
         }
+        crate::hypervisor::persistent_disk::check_bootable(Path::new(&deployment.image))?;
 
         // Admission control before the rootfs copy and the VM boot. A microVM
         // reserves its whole memory at boot, so an over-ask dies on an opaque
