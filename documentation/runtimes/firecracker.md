@@ -69,6 +69,10 @@ What Ring does: copies the rootfs per instance (or, for a squashfs image, adds a
 
 Before any of that, the deployment's memory ask is admitted against the host's available memory. A microVM reserves its whole RAM at boot, so an over-ask would otherwise die on an opaque allocation failure — and only after a full rootfs copy. The check reads `resources.requests.memory`, falling back to `resources.limits.memory`; a deployment declaring neither is not gated. A refusal backs off with the `insufficient_resources` reason and is checked again within the restart policy's `base`, since memory gets freed, without counting as a restart; each retry is checked again before any rootfs copy or VM spawn.
 
+## Logging in (cloud-init)
+
+A stock cloud image has no password: cloud-init creates its users at first boot. Give the guest a hostname, SSH keys for its default user, extra users and a cloud-config of your own with `config.cloud_init`, and publish port 22 to reach it. A stock cloud-init only reads a vfat seed: set `cidata_format = "vfat"` under `[server.runtime.firecracker]` when the guest kernel has vfat. A squashfs image boots without cloud-init, so `cloud_init` is refused there. See [`cloud_init`](/documentation/reference/manifest#cloud_init-log-in-to-a-vm).
+
 ## Persistent disk
 
 Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it. The image must be ext4: a squashfs is read-only and is refused.

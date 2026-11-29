@@ -88,11 +88,19 @@ cleanup_ch() {
 # default (read with mtools' mcopy), or ext4 with `cidata_format = "ext4"`.
 extract_cidata() {
   mkdir -p "$2"
-  if blkid -p -o value -s TYPE "$1" 2>/dev/null | grep -qx vfat; then
-    mcopy -n -i "$1" ::user-data ::meta-data "$2"/ > /dev/null 2>&1
-  else
-    debugfs -R "rdump / $2" "$1" > /dev/null 2>&1
-  fi
+  case "$(blkid -p -o value -s TYPE "$1" 2>/dev/null)" in
+    vfat)
+      command -v mcopy > /dev/null 2>&1 || { echo "mcopy (mtools) is needed to read a vfat cidata" >&2; return 1; }
+      mcopy -n -i "$1" ::user-data ::meta-data "$2"/
+      ;;
+    ext4)
+      debugfs -R "rdump / $2" "$1" > /dev/null
+      ;;
+    *)
+      echo "unknown cidata filesystem: $1" >&2
+      return 1
+      ;;
+  esac
 }
 
 setup_ch() {

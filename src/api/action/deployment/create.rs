@@ -353,6 +353,223 @@ pub(crate) const DEPLOYMENT_NAME_MAX: usize = 63;
 static DEPLOYMENT_NAME_PATTERN: once_cell::sync::Lazy<regex::Regex> =
     once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$").unwrap());
 
+static HOSTNAME_LABEL_PATTERN: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$").unwrap()
+    });
+static UNIX_USER_PATTERN: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| regex::Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").unwrap());
+
+/// Key types OpenSSH accepts in `authorized_keys` today.
+const SSH_KEY_TYPES: [&str; 7] = [
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+const MAX_SSH_KEYS: usize = 64;
+const MAX_CLOUD_INIT_USERS: usize = 32;
+const MAX_USER_DATA_BYTES: usize = 16 * 1024;
+
+/// Total size of all the public keys of a deployment, so the seed stays small.
+const MAX_SSH_KEYS_BYTES: usize = 256 * 1024;
+
+/// One public key, as one `authorized_keys` line: a known type, the key whose
+/// encoded blob starts with that same type, an optional comment, and no control
+/// character anywhere.
+fn valid_ssh_key(key: &str) -> bool {
+    use base64::Engine as _;
+
+    if key.len() > 16 * 1024 || key.chars().any(char::is_control) {
+        return false;
+    }
+    let mut parts = key.split(' ').filter(|p| !p.is_empty());
+    let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if !SSH_KEY_TYPES.contains(&kind) {
+        return false;
+    }
+    // The blob is the key in SSH wire format: a length-prefixed type name
+    // first, which must be the one declared.
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(blob) else {
+        return false;
+    };
+    let Some(len) = bytes
+        .get(..4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    else {
+        return false;
+    };
+    bytes.len() > 4 + len && bytes.get(4..4 + len) == Some(kind.as_bytes())
+}
+
+fn validate_ssh_keys(field: &str, keys: &[String], errors: &mut ViolationList) {
+    if keys.len() > MAX_SSH_KEYS {
+        errors.push(Violation::new(
+            field,
+            format!("at most {MAX_SSH_KEYS} keys, got {}", keys.len()),
+            "deployment.config.cloud_init.ssh_authorized_keys.too_many",
+        ));
+    }
+    for (index, key) in keys.iter().enumerate() {
+        if !valid_ssh_key(key) {
+            errors.push(Violation::new(
+                format!("{field}[{index}]"),
+                format!(
+                    "must be one public key line: a type ({}), the key, an optional comment",
+                    SSH_KEY_TYPES.join(", ")
+                ),
+                "deployment.config.cloud_init.ssh_authorized_keys.invalid",
+            ));
+        }
+    }
+}
+
+/// `config.cloud_init`: VM runtimes only, and every value cloud-init will act
+/// on checked here rather than left for the guest to choke on.
+fn validate_cloud_init(input: &DeploymentInput, errors: &mut ViolationList) {
+    let Some(access) = input.config.as_ref().and_then(|c| c.cloud_init.as_ref()) else {
+        return;
+    };
+    if !matches!(input.runtime.as_str(), "cloud-hypervisor" | "firecracker") {
+        errors.push(Violation::new(
+            "config.cloud_init",
+            format!(
+                "cloud_init is not supported on the {} runtime (supported: cloud-hypervisor, firecracker)",
+                input.runtime
+            ),
+            "deployment.config.cloud_init.runtime_unsupported",
+        ));
+        return;
+    }
+    // A squashfs image boots through ring-init, which does not run cloud-init.
+    if input.runtime == "firecracker"
+        && crate::runtime::firecracker::is_squashfs(std::path::Path::new(&input.image))
+    {
+        errors.push(Violation::new(
+            "config.cloud_init",
+            "a squashfs image boots without cloud-init; use an ext4 image with cloud-init",
+            "deployment.config.cloud_init.runtime_unsupported",
+        ));
+    }
+
+    if let Some(hostname) = &access.hostname
+        && (hostname.len() > 253
+            || !hostname
+                .split('.')
+                .all(|l| HOSTNAME_LABEL_PATTERN.is_match(l)))
+    {
+        errors.push(Violation::new(
+            "config.cloud_init.hostname",
+            "must be a hostname: labels of 1 to 63 letters, digits or '-', separated by '.', at most 253 characters",
+            "deployment.config.cloud_init.hostname.invalid",
+        ));
+    }
+
+    validate_ssh_keys(
+        "config.cloud_init.ssh_authorized_keys",
+        &access.ssh_authorized_keys,
+        errors,
+    );
+    let keys_bytes: usize = access
+        .ssh_authorized_keys
+        .iter()
+        .chain(
+            access
+                .users
+                .iter()
+                .flat_map(|u| u.ssh_authorized_keys.iter()),
+        )
+        .map(String::len)
+        .sum();
+    if keys_bytes > MAX_SSH_KEYS_BYTES {
+        errors.push(Violation::new(
+            "config.cloud_init",
+            format!(
+                "the public keys add up to at most {MAX_SSH_KEYS_BYTES} bytes, got {keys_bytes}"
+            ),
+            "deployment.config.cloud_init.ssh_authorized_keys.too_large",
+        ));
+    }
+
+    if access.users.len() > MAX_CLOUD_INIT_USERS {
+        errors.push(Violation::new(
+            "config.cloud_init.users",
+            format!(
+                "at most {MAX_CLOUD_INIT_USERS} users, got {}",
+                access.users.len()
+            ),
+            "deployment.config.cloud_init.users.too_many",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, user) in access.users.iter().enumerate() {
+        let field = format!("config.cloud_init.users[{index}]");
+        if !UNIX_USER_PATTERN.is_match(&user.name) {
+            errors.push(Violation::new(
+                format!("{field}.name"),
+                "must be 1 to 32 lowercase letters, digits, '_' or '-', starting with a letter or '_'",
+                "deployment.config.cloud_init.users.name.invalid",
+            ));
+        } else if user.name == "root" || user.name == "default" {
+            errors.push(Violation::new(
+                format!("{field}.name"),
+                "root and default (cloud-init's name for the image's own user) are reserved; use ssh_authorized_keys for the default user, or create a user with sudo",
+                "deployment.config.cloud_init.users.name.reserved",
+            ));
+        } else if !seen.insert(user.name.as_str()) {
+            errors.push(Violation::new(
+                format!("{field}.name"),
+                format!("user '{}' is declared twice", user.name),
+                "deployment.config.cloud_init.users.name.duplicate",
+            ));
+        }
+        validate_ssh_keys(
+            &format!("{field}.ssh_authorized_keys"),
+            &user.ssh_authorized_keys,
+            errors,
+        );
+    }
+
+    if let Some(user_data) = &access.user_data {
+        if user_data.len() > MAX_USER_DATA_BYTES {
+            errors.push(Violation::new(
+                "config.cloud_init.user_data",
+                format!(
+                    "at most {MAX_USER_DATA_BYTES} bytes, got {}",
+                    user_data.len()
+                ),
+                "deployment.config.cloud_init.user_data.too_large",
+            ));
+        } else {
+            match serde_norway::from_str::<serde_norway::Value>(user_data) {
+                Ok(serde_norway::Value::Mapping(map)) if user_data.starts_with("#cloud-config") => {
+                    // These would make cloud-init merge it its own way, and
+                    // could drop the environment, mounts and network Ring sets.
+                    for key in ["merge_how", "merge_type"] {
+                        if map.contains_key(key) {
+                            errors.push(Violation::new(
+                                "config.cloud_init.user_data",
+                                format!("{key} is not allowed: Ring decides how user_data is merged into its own cloud-config"),
+                                "deployment.config.cloud_init.user_data.merge_forbidden",
+                            ));
+                        }
+                    }
+                }
+                _ => errors.push(Violation::new(
+                    "config.cloud_init.user_data",
+                    "must be a cloud-config document: a first line '#cloud-config', then a YAML mapping",
+                    "deployment.config.cloud_init.user_data.invalid",
+                )),
+            }
+        }
+    }
+}
+
 fn validate_replicas(input: &DeploymentInput, errors: &mut ViolationList) {
     if input.replicas > MAX_REPLICAS {
         errors.push(Violation::new(
@@ -715,6 +932,8 @@ fn validate_cross_field_constraints(input: &DeploymentInput, errors: &mut Violat
 }
 
 fn validate_runtime_constraints(input: &DeploymentInput, errors: &mut ViolationList) {
+    validate_cloud_init(input, errors);
+
     // A persistent disk is the VM's own image, booted in place: only the VM
     // runtimes boot on an image file, and only one VM may write it at a time.
     if input.config.as_ref().is_some_and(|c| c.persistent_disk) {
@@ -5868,5 +6087,111 @@ mod tests {
             "got message: {}",
             event.0
         );
+    }
+
+    fn vm_with_cloud_init(cloud_init: serde_json::Value) -> serde_json::Value {
+        json!({
+            "runtime": "cloud-hypervisor",
+            "name": "vm",
+            "namespace": "ring",
+            "image": "/tmp/vm.raw",
+            "config": { "cloud_init": cloud_init }
+        })
+    }
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsDohm682D6XIE6s8v9PslUB0zZRZ0hkPAf9DKgm+Nd admin@laptop";
+
+    #[tokio::test]
+    async fn create_accepts_cloud_init_access_on_a_vm_and_returns_it() {
+        let app = new_test_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        let cloud_init = json!({
+            "hostname": "db-1.internal",
+            "ssh_authorized_keys": [KEY],
+            "users": [{ "name": "deploy", "ssh_authorized_keys": [KEY], "sudo": true }],
+            "user_data": "#cloud-config\npackages: [htop]\n"
+        });
+        let (status, codes, body) =
+            persistent_disk_response(&server, &token, vm_with_cloud_init(cloud_init.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{codes:?}");
+        assert_eq!(body["config"]["cloud_init"], cloud_init);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_cloud_init_on_a_container_runtime() {
+        let mut body = vm_with_cloud_init(json!({ "ssh_authorized_keys": [KEY] }));
+        body["runtime"] = json!("docker");
+        body["image"] = json!("nginx:1.25");
+        let (status, codes) = create_codes(body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            codes.contains(&"deployment.config.cloud_init.runtime_unsupported".to_string()),
+            "{codes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_cloud_init_values() {
+        let cases = [
+            (
+                json!({ "hostname": "bad_host!" }),
+                "deployment.config.cloud_init.hostname.invalid",
+            ),
+            (
+                json!({ "ssh_authorized_keys": [format!("{KEY}\nruncmd: [reboot]")] }),
+                "deployment.config.cloud_init.ssh_authorized_keys.invalid",
+            ),
+            (
+                json!({ "ssh_authorized_keys": ["not a key"] }),
+                "deployment.config.cloud_init.ssh_authorized_keys.invalid",
+            ),
+            (
+                json!({ "users": [{ "name": "root" }] }),
+                "deployment.config.cloud_init.users.name.reserved",
+            ),
+            (
+                json!({ "users": [{ "name": "default" }] }),
+                "deployment.config.cloud_init.users.name.reserved",
+            ),
+            (
+                json!({ "user_data": "#cloud-config\nmerge_how: replace\nruncmd: []\n" }),
+                "deployment.config.cloud_init.user_data.merge_forbidden",
+            ),
+            (
+                // Declared ed25519, encoded rsa.
+                json!({ "ssh_authorized_keys": ["ssh-ed25519 AAAAB3NzaC1yc2EAAAADAQABAAABAQ== x"] }),
+                "deployment.config.cloud_init.ssh_authorized_keys.invalid",
+            ),
+            (
+                json!({ "ssh_authorized_keys": [format!("{KEY} tab\there")] }),
+                "deployment.config.cloud_init.ssh_authorized_keys.invalid",
+            ),
+            (
+                json!({ "users": [{ "name": "Bad User" }] }),
+                "deployment.config.cloud_init.users.name.invalid",
+            ),
+            (
+                json!({ "users": [{ "name": "deploy" }, { "name": "deploy" }] }),
+                "deployment.config.cloud_init.users.name.duplicate",
+            ),
+            (
+                json!({ "user_data": "packages: [htop]" }),
+                "deployment.config.cloud_init.user_data.invalid",
+            ),
+            (
+                json!({ "user_data": "#cloud-config\n- a list" }),
+                "deployment.config.cloud_init.user_data.invalid",
+            ),
+            (
+                json!({ "user_data": format!("#cloud-config\nx: \"{}\"", "a".repeat(17 * 1024)) }),
+                "deployment.config.cloud_init.user_data.too_large",
+            ),
+        ];
+        for (cloud_init, code) in cases {
+            let (status, codes) = create_codes(vm_with_cloud_init(cloud_init.clone())).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{cloud_init}");
+            assert!(codes.contains(&code.to_string()), "{cloud_init}: {codes:?}");
+        }
     }
 }

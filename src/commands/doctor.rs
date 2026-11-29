@@ -346,7 +346,12 @@ fn check_cloud_hypervisor(config: &Config) -> Vec<Check> {
 
     checks.push(check_kvm());
     checks.push(check_capabilities(binary));
-    checks.push(check_mke2fs());
+    // The default vfat seed is built by Ring itself; only ext4 needs mke2fs.
+    if config.server.runtime.cloud_hypervisor.cidata_format
+        == Some(crate::hypervisor::cloud_init::CidataFormat::Ext4)
+    {
+        checks.push(check_mke2fs());
+    }
     checks.push(check_socat());
 
     let default_firmware = format!("{}/cloud-hypervisor/vmlinux", get_config_dir());

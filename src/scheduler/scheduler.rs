@@ -3232,6 +3232,7 @@ mod tests {
             stop_timeout: None,
             restart_interval: Some(restart_interval.to_string()),
             persistent_disk: false,
+            cloud_init: None,
         });
         deployment
     }

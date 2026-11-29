@@ -65,13 +65,14 @@ if [ -z "$ISO_PATH" ]; then
 fi
 log "cidata ISO: $ISO_PATH ($(du -h "$ISO_PATH" | cut -f1))"
 
-# Verify the image is an ext4 filesystem labelled CIDATA (NoCloud requires the
-# label, whatever the filesystem; the file only keeps its .iso name).
-label=$(e2label "$ISO_PATH" 2>&1)
-if [ "$label" != "CIDATA" ]; then
-  fail "expected cidata label 'CIDATA', got '$label'"
+# Verify the image is a vfat filesystem labelled CIDATA, the one stock
+# cloud-init's NoCloud reads (the file only keeps its .iso name).
+fstype=$(blkid -p -o value -s TYPE "$ISO_PATH" 2>&1)
+label=$(blkid -p -o value -s LABEL "$ISO_PATH" 2>&1)
+if [ "$fstype" != "vfat" ] || [ "$label" != "CIDATA" ]; then
+  fail "expected a vfat cidata labelled 'CIDATA', got type '$fstype' label '$label'"
 fi
-log "label is CIDATA"
+log "vfat, label is CIDATA"
 
 # Extract user-data and meta-data from the image so we can inspect them.
 EXTRACT_DIR="$RING_TEST_DIR/extracted"
@@ -114,7 +115,7 @@ fi
 log "both env vars present in decoded user-data"
 
 # meta-data must carry the instance-id (NoCloud requires it).
-if ! grep -qE "^instance-id: ch-" "$EXTRACT_DIR/meta-data"; then
+if ! grep -qE '"instance-id":"ch-' "$EXTRACT_DIR/meta-data"; then
   cat "$EXTRACT_DIR/meta-data" >&2
   fail "meta-data missing or malformed instance-id"
 fi

@@ -270,6 +270,7 @@ Both are required: a deployment requesting host auth on a runtime that did not a
 | `max_console_log_backups` | int | `3` | How many rotated backups (`<id>.console.log.1`, `.2`, …) to keep |
 | `init_path` | string | `$RING_CONFIG_DIR/firecracker/ring-init` | Path to the `ring-init` binary, booted as the initramfs of a microVM whose image is a squashfs. See [Squashfs images](/documentation/runtimes/firecracker#squashfs-images) |
 | `overlay_size_mib` | int | `1024` | Size of the writable layer each microVM gets over a squashfs image. Sparse: only what the guest writes takes disk space |
+| `cidata_format` | string | `"ext4"` | Filesystem of the cloud-init seed of an ext4 microVM. `"ext4"` suits minimal kernels without vfat; `"vfat"` is what stock cloud-init reads |
 
 ## Examples
 

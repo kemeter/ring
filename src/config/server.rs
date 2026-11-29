@@ -463,6 +463,10 @@ pub(crate) struct FirecrackerConfig {
     /// image. The file is sparse: only what the guest writes takes disk space.
     /// Defaults to 1024.
     pub(crate) overlay_size_mib: Option<u64>,
+    /// Filesystem of the cloud-init seed of an ext4 microVM: `ext4` (default),
+    /// which minimal kernels without vfat can mount, or `vfat`, the one stock
+    /// cloud-init reads.
+    pub(crate) cidata_format: Option<crate::hypervisor::cloud_init::CidataFormat>,
 }
 
 /// User-facing configuration for the embedded web dashboard. Off by default

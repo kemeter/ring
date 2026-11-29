@@ -314,6 +314,11 @@ Environment values support two forms:
 | `config.persistent_disk` refuses a disk another active VM deployment uses     | `deployment.image.persistent_disk_in_use`                  |
 | `config.persistent_disk` refuses a squashfs image on firecracker              | `deployment.image.persistent_disk_read_only`               |
 | `config.persistent_disk` below `privileged` needs a disk under `allowed_host_paths` | `deployment.config.persistent_disk.forbidden`          |
+| `config.cloud_init` is cloud-hypervisor/firecracker-only, and not on a firecracker squashfs image | `deployment.config.cloud_init.runtime_unsupported` |
+| `config.cloud_init.hostname` must be a hostname                               | `deployment.config.cloud_init.hostname.invalid`            |
+| `config.cloud_init` keys must be valid public keys on one line, at most 64, 256 KiB in all | `deployment.config.cloud_init.ssh_authorized_keys.invalid` / `.too_many` / `.too_large` |
+| `config.cloud_init.users[i].name` must be a Unix user name, not `root` nor `default`, unique | `deployment.config.cloud_init.users.name.invalid` / `.reserved` / `.duplicate` |
+| `config.cloud_init.user_data` must be a `#cloud-config` YAML mapping of at most 16 KiB, without `merge_how` or `merge_type` | `deployment.config.cloud_init.user_data.invalid` / `.too_large` / `.merge_forbidden` |
 | `config.restart_interval` is docker/podman/containerd-only                    | `deployment.config.restart_interval.runtime_unsupported`   |
 | `kind: job` cannot take a `config.restart_interval`                           | `deployment.config.restart_interval.job_unsupported`       |
 

@@ -140,6 +140,11 @@ struct DeploymentConfig {
     /// VM runtimes only: boot on the image itself and keep it across instances.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     persistent_disk: bool,
+
+    /// VM runtimes only: hostname, users, SSH keys and a cloud-config for the
+    /// guest. Passed through as written: the server validates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_init: Option<serde_json::Value>,
 }
 
 /// Numeric uid/gid the container runs as (forwarded to Docker's `User`).
