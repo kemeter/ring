@@ -65,6 +65,8 @@ pub(crate) struct FirecrackerRuntimeConfig {
     pub init_path: String,
     /// Size (MiB) of the sparse writable layer over a squashfs image.
     pub overlay_size_mib: u64,
+    /// Filesystem of the cloud-init seed of an ext4 microVM.
+    pub cidata_format: crate::hypervisor::cloud_init::CidataFormat,
 }
 
 impl Default for FirecrackerRuntimeConfig {
@@ -79,6 +81,7 @@ impl Default for FirecrackerRuntimeConfig {
             max_console_log_backups: 3,
             init_path: format!("{}/firecracker/ring-init", base_dir),
             overlay_size_mib: 1024,
+            cidata_format: crate::hypervisor::cloud_init::CidataFormat::Ext4,
         }
     }
 }
@@ -112,6 +115,7 @@ impl FirecrackerRuntimeConfig {
                 .unwrap_or(defaults.max_console_log_backups),
             init_path: user.init_path.clone().unwrap_or(defaults.init_path),
             overlay_size_mib: user.overlay_size_mib.unwrap_or(defaults.overlay_size_mib),
+            cidata_format: user.cidata_format.unwrap_or(defaults.cidata_format),
         }
     }
 }
@@ -497,6 +501,18 @@ impl FirecrackerLifecycle {
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
         let squashfs = super::initramfs::is_squashfs(Path::new(&deployment.image));
+        // The API refuses it too, but the image may have changed since.
+        if squashfs
+            && deployment
+                .config
+                .as_ref()
+                .is_some_and(|c| c.cloud_init.is_some())
+        {
+            return Err(RuntimeError::InstanceCreationFailed(format!(
+                "'{}' is a squashfs image, which boots without cloud-init: config.cloud_init cannot apply; use an ext4 image with cloud-init",
+                deployment.image
+            )));
+        }
         if persistent && squashfs {
             return Err(RuntimeError::InstanceCreationFailed(format!(
                 "'{}' is a read-only squashfs image and cannot be a persistent disk: use an ext4 image",
@@ -891,6 +907,7 @@ impl FirecrackerLifecycle {
                 &guest_mounts,
                 guest_net.as_ref(),
                 &socket_dir,
+                self.config.cidata_format,
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -2352,6 +2369,7 @@ mod tests {
             max_console_log_backups: None,
             init_path: Some("/opt/fc/ring-init".to_string()),
             overlay_size_mib: None,
+            cidata_format: None,
         };
         let cfg = FirecrackerRuntimeConfig::from_user_config(&user);
         assert_eq!(cfg.binary_path, "/opt/fc/firecracker");

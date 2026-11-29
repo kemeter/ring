@@ -248,6 +248,44 @@ pub(crate) struct DeploymentConfig {
     /// from serialization when `false`, like `use_host_auth`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) persistent_disk: bool,
+    /// VM runtimes only: what cloud-init sets up in the guest besides the
+    /// environment, mounts and network Ring configures (hostname, users, SSH
+    /// keys, a cloud-config of the user's own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cloud_init: Option<CloudInitConfig>,
+}
+
+/// `config.cloud_init` of a VM deployment.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloudInitConfig {
+    /// The guest's hostname. Defaults to the instance id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hostname: Option<String>,
+    /// Public keys allowed to log in as the image's default user (`ubuntu`,
+    /// `debian`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ssh_authorized_keys: Vec<String>,
+    /// Users to create, next to the image's default user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) users: Vec<CloudInitUser>,
+    /// A `#cloud-config` document merged after the one Ring generates: it can
+    /// add list entries and keys Ring does not set, not override Ring's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_data: Option<String>,
+}
+
+/// A user cloud-init creates in the guest. Its password is locked: it logs in
+/// with its SSH keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloudInitUser {
+    pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ssh_authorized_keys: Vec<String>,
+    /// Passwordless sudo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) sudo: bool,
 }
 
 /// Shortest `restart_interval` accepted: anything tighter is a restart loop

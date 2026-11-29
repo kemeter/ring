@@ -511,7 +511,7 @@ See [how-to: configure health checks](/documentation/how-to/configure-health-che
 
 Runtime-level configuration: image pull policy, registry credentials.
 
-> **Container runtimes, except `persistent_disk`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk` is their only field.
+> **Container runtimes, except `persistent_disk` and `cloud_init`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk` and `cloud_init` are their only fields.
 
 ```yaml
 config:
@@ -534,6 +534,7 @@ config:
 | `stop_timeout` | Seconds an instance is given to exit after the stop signal before it is killed. Default: the runtime's own (10s). Docker, Podman and containerd. See below. |
 | `restart_interval` | Age after which Ring replaces an instance, one at a time, e.g. `24h` or `1h30m`. At least `5m`, at most `365d`. Workers on `docker`, `podman` and `containerd`. See below. |
 | `persistent_disk` | `true` to boot the VM on `image` itself instead of a private copy, and keep it when the instance goes. One instance at a time. `cloud-hypervisor` and `firecracker`. See below. |
+| `cloud_init` | Hostname, SSH keys, users and a cloud-config of your own for the guest. `cloud-hypervisor` and `firecracker`. See below. |
 
 On Docker and Podman, an image pull runs in the background. A start waits up to 2 seconds for it; a longer pull leaves the deployment `pending`, with an `image_pull_started` event, and the start goes ahead on the pass after it ends. A slow or unreachable registry therefore never holds up the other deployments. A pull still running after 10 minutes is reported as failed (`image_pull`).
 
@@ -578,6 +579,48 @@ deployments:
 - `environment` and volumes still work: cloud-init runs at each boot from its own disk.
 
 Refused on the container runtimes, which keep data in [volumes](#volumes).
+
+### `cloud_init`: log in to a VM
+
+A stock cloud image (Ubuntu, Debian, ...) has no password and no user ready to log in: cloud-init creates them at first boot from what the platform hands it. `cloud_init` says what Ring hands it, next to the environment, mounts and network it already configures.
+
+```yaml
+deployments:
+  db:
+    name: db
+    namespace: default
+    runtime: cloud-hypervisor
+    image: /var/lib/ring/disks/db.raw
+    ports:
+      - published: 2222
+        target: 22
+    config:
+      cloud_init:
+        hostname: db-1
+        ssh_authorized_keys:            # for the image's default user (ubuntu, debian, ...)
+          - "<your public key, as in ~/.ssh/id_ed25519.pub>"
+        users:
+          - name: deploy
+            ssh_authorized_keys:
+              - "<a public key>"
+            sudo: true                  # passwordless sudo
+        user_data: |
+          #cloud-config
+          packages: [htop]
+```
+
+| Field | Description |
+|---|---|
+| `hostname` | The guest's hostname: labels of letters, digits and `-`, separated by `.`. Defaults to the instance id. |
+| `ssh_authorized_keys` | Public keys allowed to log in as the image's default user. One key per entry, of a type OpenSSH accepts (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-*`). At most 64. |
+| `users` | Users to create next to the default one. Each has a `name` (a Unix user name, not `root` nor `default`, cloud-init's name for the image's own user), `ssh_authorized_keys`, and `sudo: true` for passwordless sudo. Their password is locked: they log in with their keys. At most 32. |
+| `user_data` | A cloud-config of your own: a first line `#cloud-config`, then a YAML mapping, at most 16 KiB, without `merge_how` or `merge_type`. It is merged after Ring's: its lists are appended to Ring's (`packages`, `runcmd`, `write_files`, `users`) and its other keys are kept only where Ring sets none. It runs as root in the guest, so it can still change what Ring set up there (rewrite `/etc/ring/env`, unmount a volume); it never reaches the host. |
+
+- Keys are checked to be real public keys (the type they declare is the one they encode), and all the keys of a deployment add up to at most 256 KiB.
+- Removing a key, a user or `sudo` revokes it at the next boot: at every boot, before cloud-init sets the current keys and sudo rules, Ring has it remove the ones Ring gave before (they carry `ring-managed-key` at the end of their comment) and `/etc/sudoers.d/90-cloud-init-users`. Keys added by hand in the guest are left alone. A removed user's account stays, with a locked password and no Ring key.
+- The guest needs cloud-init, which every standard cloud image ships. On Firecracker, set `cidata_format = "vfat"` under `[server.runtime.firecracker]` for a stock cloud-init to read the seed, and a squashfs image boots without cloud-init, so `cloud_init` is refused there.
+- The settings apply at every boot of a new instance; with a [`persistent_disk`](#persistent_disk-keep-a-vms-disk), that is every start.
+- Publish port 22 to reach the guest over SSH from the host's network.
 
 ### `restart_interval`: replace instances on a schedule
 

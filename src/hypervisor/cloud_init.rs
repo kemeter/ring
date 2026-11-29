@@ -17,17 +17,30 @@
 //! guest must have cloud-init installed (true for every standard cloud image:
 //! Ubuntu Cloud, Fedora Cloud, Debian Cloud, Cirros, ...).
 //!
-//! The image is an ext4 filesystem labelled `CIDATA`, built with `mke2fs -d`
-//! (e2fsprogs, userspace — no mount, no root). NoCloud accepts any labelled
-//! filesystem; ext4 is chosen because minimal guest kernels (e.g. the
-//! Firecracker CI vmlinux) ship neither iso9660 nor vfat — only ext4, which is
-//! what the root disk uses — so an ISO/FAT datasource would be unmountable.
+//! The image is labelled `CIDATA`. cloud-init's NoCloud datasource only reads a
+//! `vfat` or `iso9660` filesystem with that label, so Cloud Hypervisor builds a
+//! FAT image by default: its guests boot through EFI and always have `vfat`.
+//! Some minimal guest kernels (the Firecracker CI vmlinux) ship neither vfat nor
+//! iso9660, only ext4; their init reads the ext4 `CIDATA` image Firecracker
+//! builds. [`CidataFormat`] picks between the two.
 
 use crate::hypervisor::error::RuntimeError;
-use crate::models::deployments::{Deployment, EnvValue};
+use crate::models::deployments::{CloudInitConfig, Deployment, EnvValue};
+use serde::Deserialize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
+
+/// The filesystem of the cidata image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CidataFormat {
+    /// FAT, built in-process. The one stock cloud-init reads (with iso9660).
+    #[default]
+    Vfat,
+    /// ext4, built with `mke2fs -d`, for guest kernels without vfat.
+    Ext4,
+}
 
 /// How the guest reaches a mount's backing storage.
 ///
@@ -100,6 +113,7 @@ pub(crate) async fn build_cidata_iso(
     mounts: &[GuestMount],
     net: Option<&GuestNet>,
     output_dir: &Path,
+    format: CidataFormat,
 ) -> Result<PathBuf, RuntimeError> {
     // Filter to plain values. Any unresolved SecretRef at this stage is a
     // scheduler bug — secrets must already be resolved before reaching the
@@ -117,51 +131,114 @@ pub(crate) async fn build_cidata_iso(
         }
     }
 
-    // Stage the two files cloud-init's NoCloud expects on the ISO root.
-    let staging = output_dir.join(format!("{}.cidata", instance_id));
-    if staging.exists() {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
+    let access = deployment
+        .config
+        .as_ref()
+        .and_then(|c| c.cloud_init.as_ref());
+    let mut user_data = render_user_data(&envs, mounts, net);
+    if let Some(access) = access {
+        user_data.push_str(&render_access(access));
+        if let Some(own) = &access.user_data {
+            user_data = render_multipart(&user_data, own);
+        }
     }
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(RuntimeError::Io)?;
-    // The user-data carries the environment in clear, secrets included: only
-    // the user Ring runs as may read it, on its way into the image as in it.
-    tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
-        .await
-        .map_err(RuntimeError::Io)?;
+    let meta_data = render_meta_data(instance_id, access.and_then(|a| a.hostname.as_deref()));
 
-    let user_data = render_user_data(&envs, mounts, net);
-    let meta_data = render_meta_data(instance_id);
-
-    tokio::fs::write(staging.join("user-data"), user_data)
-        .await
-        .map_err(RuntimeError::Io)?;
-    tokio::fs::write(staging.join("meta-data"), meta_data)
-        .await
-        .map_err(RuntimeError::Io)?;
-
-    // Build the NoCloud datasource as an ext4 image rather than ISO9660.
-    // NoCloud accepts any labelled filesystem, but minimal guest kernels (e.g.
-    // the Firecracker CI vmlinux) ship neither iso9660 nor vfat — only ext4 (it's
-    // what the root disk uses), so an ISO/FAT cidata fails to mount and the guest
-    // never gets its network config. The file keeps the `.cidata.iso` name for
-    // callers that reference it, but its content is ext4 labelled CIDATA.
+    // The file keeps the `.cidata.iso` name callers reference, whatever its
+    // filesystem.
     let img_path = output_dir.join(format!("{}.cidata.iso", instance_id));
     if img_path.exists() {
         let _ = tokio::fs::remove_file(&img_path).await;
     }
-    let img_str = img_path
-        .to_str()
-        .ok_or_else(|| RuntimeError::Other(format!("non-UTF-8 cidata path: {:?}", img_path)))?;
-    // Created private before mke2fs fills it, which keeps the existing mode.
+    // The user-data carries the environment in clear, secrets included: the
+    // image is created private, and the builders keep its mode.
     create_private(&img_path).map_err(RuntimeError::Io)?;
 
-    let result = build_ext4_cidata(img_str, &staging).await;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    result?;
+    match format {
+        CidataFormat::Vfat => {
+            let path = img_path.clone();
+            tokio::task::spawn_blocking(move || {
+                build_vfat_cidata(
+                    &path,
+                    &[
+                        ("user-data", user_data.as_bytes()),
+                        ("meta-data", meta_data.as_bytes()),
+                    ],
+                )
+            })
+            .await
+            .map_err(|e| RuntimeError::Other(format!("cidata build task failed: {e}")))?
+            .map_err(|e| RuntimeError::Other(format!("cannot build the vfat cidata: {e}")))?;
+        }
+        CidataFormat::Ext4 => {
+            // mke2fs seeds the filesystem from a directory.
+            let staging = output_dir.join(format!("{}.cidata", instance_id));
+            if staging.exists() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+            }
+            tokio::fs::create_dir_all(&staging)
+                .await
+                .map_err(RuntimeError::Io)?;
+            // Only the user Ring runs as may read the staged files either.
+            tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(RuntimeError::Io)?;
+            let payload = user_data.len() + meta_data.len();
+            let staged = async {
+                tokio::fs::write(staging.join("user-data"), user_data).await?;
+                tokio::fs::write(staging.join("meta-data"), meta_data).await
+            }
+            .await
+            .map_err(RuntimeError::Io);
+            let img_str = img_path.to_str().ok_or_else(|| {
+                RuntimeError::Other(format!("non-UTF-8 cidata path: {:?}", img_path))
+            });
+            let result = match (staged, img_str) {
+                (Ok(()), Ok(img_str)) => build_ext4_cidata(img_str, &staging, payload).await,
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            result?;
+        }
+    }
 
     Ok(img_path)
+}
+
+/// Size of a cidata image holding `payload` bytes of files: at least 1 MiB,
+/// and twice the payload plus 512 KiB of room for the filesystem itself.
+fn cidata_image_bytes(payload: usize) -> u64 {
+    (2 * payload as u64 + 512 * 1024).max(1024 * 1024)
+}
+
+/// Fill `img` (an existing, empty file) with a FAT filesystem labelled `CIDATA`
+/// holding `files` at its root. Built in-process: no mount, no root, no tool on
+/// the host.
+fn build_vfat_cidata(img: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut disk = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)?;
+    disk.set_len(cidata_image_bytes(files.iter().map(|(_, c)| c.len()).sum()))?;
+    fatfs::format_volume(
+        &mut disk,
+        fatfs::FormatVolumeOptions::new()
+            .fat_type(fatfs::FatType::Fat12)
+            .volume_label(*b"CIDATA     "),
+    )?;
+    let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new())?;
+    {
+        let root = fs.root_dir();
+        for (name, content) in files {
+            let mut file = root.create_file(name)?;
+            file.truncate()?;
+            file.write_all(content)?;
+        }
+    }
+    fs.unmount()?;
+    disk.sync_all()
 }
 
 /// Create an empty file only its owner can read and write (0600), whatever
@@ -178,14 +255,13 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Create an ext4 image labelled `CIDATA` containing the staged user-data and
-/// meta-data, using `mke2fs -d` — no mounting, no root.
-///
-/// ext4 is chosen over ISO9660/vfat because it's the one filesystem every Linux
-/// guest kernel can mount (it's what the root disk uses). Minimal microVM
-/// kernels (e.g. the Firecracker CI vmlinux) frequently ship neither iso9660
-/// nor vfat, leaving the NoCloud datasource unreadable; ext4 always works.
-/// NoCloud locates the datasource by the `CIDATA` label regardless of fs type.
-async fn build_ext4_cidata(img_str: &str, staging: &Path) -> Result<(), RuntimeError> {
+/// meta-data, using `mke2fs -d`: no mounting, no root. For guest kernels that
+/// have ext4 (their root filesystem) but neither vfat nor iso9660.
+async fn build_ext4_cidata(
+    img_str: &str,
+    staging: &Path,
+    payload: usize,
+) -> Result<(), RuntimeError> {
     let staging_str = staging
         .to_str()
         .ok_or_else(|| RuntimeError::Other(format!("non-UTF-8 staging path: {:?}", staging)))?;
@@ -224,7 +300,7 @@ async fn build_ext4_cidata(img_str: &str, staging: &Path) -> Result<(), RuntimeE
             "-d",
             staging_str,
             img_str,
-            "1M",
+            &format!("{}k", cidata_image_bytes(payload) / 1024),
         ])
         .output()
         .await
@@ -258,15 +334,118 @@ pub(crate) fn seed_needed(
         || deployment
             .config
             .as_ref()
-            .is_some_and(|c| c.persistent_disk)
+            .is_some_and(|c| c.persistent_disk || c.cloud_init.is_some())
 }
 
-fn render_meta_data(instance_id: &str) -> String {
-    // instance-id is the only mandatory NoCloud field. local-hostname is a
-    // nice-to-have so that `hostname` inside the VM matches the Ring instance.
+fn render_meta_data(instance_id: &str, hostname: Option<&str>) -> String {
+    // instance-id is the only mandatory NoCloud field; a new one per instance
+    // makes cloud-init apply the seed again. local-hostname is the deployment's
+    // hostname, or the instance id so `hostname` inside the VM matches it.
+    // Written as JSON, which is valid YAML: a hostname such as `yes` or `123`
+    // stays a string, and CirrOS' reader expects JSON.
+    let mut meta = serde_json::Map::new();
+    meta.insert("instance-id".to_string(), instance_id.into());
+    meta.insert(
+        "local-hostname".to_string(),
+        hostname.unwrap_or(instance_id).into(),
+    );
+    format!("{}\n", serde_json::Value::Object(meta))
+}
+
+/// Marks the keys Ring hands cloud-init, as the last word of their comment, so
+/// the next boot can take them back.
+const MANAGED_KEY_MARKER: &str = "ring-managed-key";
+
+/// Run by cloud-init at every boot, before it sets users and keys up: removes
+/// the keys and sudo rules Ring gave on a previous boot, so cloud-init then
+/// sets only the current ones. A key, user or sudo right removed from the
+/// deployment is revoked at the next boot of a persistent disk, while keys
+/// added by hand in the guest are left alone.
+const REVOKE_COMMAND: &str = "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f \"$f\" ] && sed -i '/ ring-managed-key$/d' \"$f\"; done; rm -f /etc/sudoers.d/90-cloud-init-users";
+
+/// A public key as handed to cloud-init: its comment ends with the marker.
+fn managed_key(key: &str) -> String {
+    format!("{} {MANAGED_KEY_MARKER}", key.trim_end())
+}
+
+/// A YAML scalar for `value`: a JSON string, which is valid YAML and leaves no
+/// room for a value to break out of its field.
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).expect("a string always serialises")
+}
+
+/// The top-level keys of `config.cloud_init` that go into Ring's cloud-config:
+/// hostname, keys for the image's default user, and extra users. Appended to
+/// what [`render_user_data`] writes, whose keys it does not repeat.
+fn render_access(access: &CloudInitConfig) -> String {
+    let mut out = String::new();
+    if let Some(hostname) = &access.hostname {
+        out.push_str(&format!(
+            "hostname: {}\npreserve_hostname: false\n",
+            yaml_string(hostname)
+        ));
+    }
+    if !access.ssh_authorized_keys.is_empty() {
+        out.push_str("ssh_authorized_keys:\n");
+        for key in &access.ssh_authorized_keys {
+            out.push_str(&format!("  - {}\n", yaml_string(&managed_key(key))));
+        }
+    }
+    if !access.users.is_empty() {
+        // `default` keeps the image's own user next to the new ones.
+        out.push_str("users:\n  - default\n");
+        for user in &access.users {
+            out.push_str(&format!(
+                "  - name: {}\n    lock_passwd: true\n    shell: /bin/bash\n",
+                yaml_string(&user.name)
+            ));
+            if user.sudo {
+                out.push_str("    sudo: \"ALL=(ALL) NOPASSWD:ALL\"\n");
+            }
+            if !user.ssh_authorized_keys.is_empty() {
+                out.push_str("    ssh_authorized_keys:\n");
+                for key in &user.ssh_authorized_keys {
+                    out.push_str(&format!("      - {}\n", yaml_string(&managed_key(key))));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How cloud-init merges the deployment's own cloud-config into Ring's: lists
+/// are appended (packages, runcmd, write_files, users) and keys Ring sets are
+/// kept, so the deployment adds to the guest's setup without undoing it.
+const USER_DATA_MERGE: &str = "list(append)+dict(no_replace,recurse_list)+str()";
+
+/// Ring's cloud-config then the deployment's, as a MIME multipart user-data,
+/// which cloud-init merges part by part.
+fn render_multipart(ring: &str, own: &str) -> String {
+    let boundary = format!("==ring-{}==", uuid::Uuid::new_v4().simple());
+    // Base64 parts: cloud-init decodes a raw part with a non-ASCII character
+    // (an accented key comment) wrongly, and would drop it whole.
+    let part = |name: &str, extra: &str, body: &str| {
+        format!(
+            "--{boundary}\n\
+Content-Type: text/cloud-config; charset=\"utf-8\"\n\
+Content-Transfer-Encoding: base64\n\
+Content-Disposition: attachment; filename=\"{name}\"\n\
+{extra}\n\
+{encoded}\n",
+            encoded = base64_encode(body),
+        )
+    };
     format!(
-        "instance-id: {id}\nlocal-hostname: {id}\n",
-        id = instance_id
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\n\
+MIME-Version: 1.0\n\
+\n\
+{ring_part}{own_part}--{boundary}--\n",
+        ring_part = part("ring.cfg", "", ring),
+        own_part = part(
+            "user-data.cfg",
+            &format!("Merge-Type: {USER_DATA_MERGE}\n"),
+            own
+        ),
     )
 }
 
@@ -353,21 +532,24 @@ fn render_user_data(
 
     format!(
         "#cloud-config
+bootcmd:
+  - {revoke}
 write_files:
   - path: /etc/ring/env
     permissions: '0600'
     encoding: b64
-    content: {env_b64}
+    content: \"{env_b64}\"
   - path: /etc/profile.d/ring-env.sh
     permissions: '0644'
     encoding: b64
-    content: {profile_b64}
+    content: \"{profile_b64}\"
   - path: /etc/systemd/system/service.d/ring-env.conf
     permissions: '0644'
     encoding: b64
-    content: {dropin_b64}
+    content: \"{dropin_b64}\"
 {mounts_block}runcmd:
-{runcmd_lines}"
+{runcmd_lines}",
+        revoke = yaml_string(REVOKE_COMMAND),
     )
 }
 
@@ -514,9 +696,9 @@ mod tests {
 
     #[test]
     fn meta_data_includes_instance_id() {
-        let md = render_meta_data("ch-deadbeef");
-        assert!(md.contains("instance-id: ch-deadbeef"));
-        assert!(md.contains("local-hostname: ch-deadbeef"));
+        let md = render_meta_data("ch-deadbeef", None);
+        assert!(md.contains("\"instance-id\":\"ch-deadbeef\""));
+        assert!(md.contains("\"local-hostname\":\"ch-deadbeef\""));
     }
 
     fn ext4_tools_or_skip(test: &str) -> bool {
@@ -605,15 +787,21 @@ mod tests {
             false,
         )];
 
-        let iso = build_cidata_iso("ch-cidata-test", &dep, &mounts, None, &dir)
-            .await
-            .expect("e2fsprogs should produce a cidata image");
+        let iso = build_cidata_iso(
+            "ch-cidata-test",
+            &dep,
+            &mounts,
+            None,
+            &dir,
+            CidataFormat::Ext4,
+        )
+        .await
+        .expect("e2fsprogs should produce a cidata image");
 
         let meta = tokio::fs::metadata(&iso).await.unwrap();
         assert!(meta.is_file(), "cidata should be a file");
         assert!(meta.len() > 0, "cidata should not be empty");
-        // The datasource is an ext4 image (not ISO9660): minimal guest kernels
-        // ship neither iso9660 nor vfat, only ext4. The ext4 superblock starts
+        // The ext4 format, for guest kernels without vfat. The ext4 superblock starts
         // at byte 1024; its magic 0xEF53 (little-endian) sits at offset 0x38
         // within it (file offset 0x438), and the 16-byte volume label
         // (s_volume_name) at offset 0x78 (file offset 0x478).
@@ -655,11 +843,281 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
         let dep = empty_deployment("ch-cidata-empty");
-        let iso = build_cidata_iso("ch-cidata-empty", &dep, &[], None, &dir)
+        let iso = build_cidata_iso("ch-cidata-empty", &dep, &[], None, &dir, CidataFormat::Ext4)
             .await
             .expect("empty cidata should still build");
         assert!(iso.exists());
 
         tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_default_cidata_is_a_private_vfat_image_cloud_init_can_read() {
+        let dir = std::env::temp_dir().join(format!("ring-cidata-vfat-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut dep = empty_deployment("ch-cidata-vfat");
+        dep.environment
+            .insert("GREETING".to_string(), EnvValue::Plain("hello".to_string()));
+
+        let iso = build_cidata_iso(
+            "ch-cidata-vfat",
+            &dep,
+            &[],
+            None,
+            &dir,
+            CidataFormat::default(),
+        )
+        .await
+        .expect("the vfat cidata builds without any host tool");
+
+        let mode = std::fs::metadata(&iso).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the seed holds the environment in clear");
+
+        // Read it back as a FAT filesystem: label and both files.
+        {
+            use std::io::Read;
+            let disk = std::fs::File::open(&iso).unwrap();
+            let fs = fatfs::FileSystem::new(disk, fatfs::FsOptions::new()).unwrap();
+            assert_eq!(fs.volume_label().trim_end(), "CIDATA");
+            let root = fs.root_dir();
+            let mut user_data = String::new();
+            root.open_file("user-data")
+                .unwrap()
+                .read_to_string(&mut user_data)
+                .unwrap();
+            assert!(user_data.starts_with("#cloud-config"), "{user_data}");
+            let mut meta_data = String::new();
+            root.open_file("meta-data")
+                .unwrap()
+                .read_to_string(&mut meta_data)
+                .unwrap();
+            assert!(
+                meta_data.contains("\"instance-id\":\"ch-cidata-vfat\""),
+                "{meta_data}"
+            );
+        }
+
+        // cloud-init finds its seed with blkid: TYPE=vfat and LABEL=CIDATA.
+        if let Ok(out) = std::process::Command::new("blkid")
+            .args(["-p", "-o", "export"])
+            .arg(&iso)
+            .output()
+            && out.status.success()
+        {
+            let probe = String::from_utf8_lossy(&out.stdout);
+            assert!(probe.contains("TYPE=vfat"), "{probe}");
+            assert!(probe.contains("LABEL=CIDATA"), "{probe}");
+        }
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[test]
+    fn the_cidata_format_reads_from_config() {
+        #[derive(serde::Deserialize)]
+        struct Section {
+            cidata_format: CidataFormat,
+        }
+        let parse = |v: &str| {
+            toml::from_str::<Section>(&format!("cidata_format = \"{v}\"")).map(|s| s.cidata_format)
+        };
+        assert_eq!(parse("vfat").unwrap(), CidataFormat::Vfat);
+        assert_eq!(parse("ext4").unwrap(), CidataFormat::Ext4);
+        assert!(parse("iso9660").is_err());
+        assert_eq!(CidataFormat::default(), CidataFormat::Vfat);
+    }
+
+    fn access() -> CloudInitConfig {
+        CloudInitConfig {
+            hostname: Some("db-1".to_string()),
+            ssh_authorized_keys: vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsDohm682D6XIE6s8v9PslUB0zZRZ0hkPAf9DKgm+Nd admin@laptop".to_string(),
+            ],
+            users: vec![crate::models::deployments::CloudInitUser {
+                name: "deploy".to_string(),
+                ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsDohm682D6XIE6s8v9PslUB0zZRZ0hkPAf9DKgm+Nd ci".to_string()],
+                sudo: true,
+            }],
+            user_data: None,
+        }
+    }
+
+    #[test]
+    fn access_settings_extend_rings_cloud_config_as_valid_yaml() {
+        let mut doc = render_user_data(&[("A".to_string(), "1".to_string())], &[], None);
+        doc.push_str(&render_access(&access()));
+
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).expect("valid YAML");
+        assert_eq!(yaml["hostname"], "db-1");
+        // Marked, so the next boot can take the key back.
+        assert_eq!(
+            yaml["ssh_authorized_keys"][0],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsDohm682D6XIE6s8v9PslUB0zZRZ0hkPAf9DKgm+Nd admin@laptop ring-managed-key"
+        );
+        // The image's own user is kept next to the new one.
+        assert_eq!(yaml["users"][0], "default");
+        assert_eq!(yaml["users"][1]["name"], "deploy");
+        assert_eq!(yaml["users"][1]["sudo"], "ALL=(ALL) NOPASSWD:ALL");
+        assert_eq!(yaml["users"][1]["lock_passwd"], true);
+        assert_eq!(
+            yaml["users"][1]["ssh_authorized_keys"][0],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsDohm682D6XIE6s8v9PslUB0zZRZ0hkPAf9DKgm+Nd ci ring-managed-key"
+        );
+        // Ring's own keys are still there.
+        assert!(yaml["write_files"].is_sequence());
+        assert!(yaml["runcmd"].is_sequence());
+    }
+
+    #[test]
+    fn a_value_cannot_break_out_of_its_field() {
+        let hostile = CloudInitConfig {
+            hostname: Some("x\nruncmd: [reboot]".to_string()),
+            ..Default::default()
+        };
+        let doc = format!("#cloud-config\n{}", render_access(&hostile));
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).expect("valid YAML");
+        assert_eq!(yaml["hostname"], "x\nruncmd: [reboot]");
+        assert!(yaml.get("runcmd").is_none(), "{doc}");
+    }
+
+    #[test]
+    fn user_data_is_a_second_mime_part_merged_without_overriding_ring() {
+        use base64::Engine as _;
+        let own = "#cloud-config\npackages: [htop]\nwrite_files: [{path: /etc/caf\u{e9}, content: \u{e9}t\u{e9}}]\n";
+        let doc = render_multipart("#cloud-config\nruncmd: []\n", own);
+        let boundary = doc
+            .lines()
+            .next()
+            .and_then(|l| l.split("boundary=\"").nth(1))
+            .and_then(|b| b.strip_suffix('"'))
+            .expect("a boundary");
+        let parts: Vec<&str> = doc.split(&format!("--{boundary}")).collect();
+        // Preamble, two parts, then the closing `--`.
+        assert_eq!(parts.len(), 4, "{doc}");
+        assert!(parts[3].starts_with("--"), "{doc}");
+        let decode = |part: &str| {
+            let (headers, body) = part.split_once("\n\n").expect("headers then body");
+            assert!(
+                headers.contains("Content-Transfer-Encoding: base64"),
+                "{headers}"
+            );
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(body.trim())
+                .unwrap();
+            (headers.to_string(), String::from_utf8(bytes).unwrap())
+        };
+        let (ring_headers, ring_body) = decode(parts[1]);
+        assert!(!ring_headers.contains("Merge-Type"));
+        assert_eq!(ring_body, "#cloud-config\nruncmd: []\n");
+        // The deployment's part keeps its accents, and says how to merge.
+        let (own_headers, own_body) = decode(parts[2]);
+        assert!(own_headers.contains(&format!("Merge-Type: {USER_DATA_MERGE}")));
+        assert_eq!(own_body, own);
+    }
+
+    #[test]
+    fn meta_data_is_json_and_carries_the_hostname_when_set() {
+        let parse = |md: String| serde_json::from_str::<serde_json::Value>(&md).unwrap();
+        let md = parse(render_meta_data("ch-1", Some("db-1")));
+        assert_eq!(md["instance-id"], "ch-1");
+        assert_eq!(md["local-hostname"], "db-1");
+        assert_eq!(
+            parse(render_meta_data("ch-1", None))["local-hostname"],
+            "ch-1"
+        );
+        // A hostname YAML would read as a boolean or a number stays a string.
+        for host in ["yes", "123", "2024-01-01"] {
+            let md = render_meta_data("ch-1", Some(host));
+            let yaml: serde_norway::Value = serde_norway::from_str(&md).unwrap();
+            assert_eq!(
+                yaml["local-hostname"],
+                serde_norway::Value::String(host.to_string()),
+                "{md}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_init_settings_alone_need_a_seed() {
+        let mut dep = empty_deployment("keys-only");
+        assert!(!seed_needed(&dep, false, false));
+        dep.config = Some(crate::models::deployments::DeploymentConfig {
+            cloud_init: Some(access()),
+            ..serde_json::from_str("{}").unwrap()
+        });
+        assert!(seed_needed(&dep, false, false));
+    }
+
+    #[tokio::test]
+    async fn the_seed_carries_keys_hostname_and_user_data() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("ring-cidata-keys-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut dep = empty_deployment("ch-keys");
+        dep.config = Some(crate::models::deployments::DeploymentConfig {
+            cloud_init: Some(CloudInitConfig {
+                user_data: Some("#cloud-config\npackages: [htop]\n".to_string()),
+                ..access()
+            }),
+            ..serde_json::from_str("{}").unwrap()
+        });
+
+        let iso = build_cidata_iso("ch-keys", &dep, &[], None, &dir, CidataFormat::Vfat)
+            .await
+            .unwrap();
+        let fs =
+            fatfs::FileSystem::new(std::fs::File::open(&iso).unwrap(), fatfs::FsOptions::new())
+                .unwrap();
+        let read = |name: &str| {
+            let mut out = String::new();
+            fs.root_dir()
+                .open_file(name)
+                .unwrap()
+                .read_to_string(&mut out)
+                .unwrap();
+            out
+        };
+        let user_data = read("user-data");
+        assert!(
+            user_data.starts_with("Content-Type: multipart/mixed"),
+            "{user_data}"
+        );
+        assert!(user_data.contains("Merge-Type"), "{user_data}");
+        assert!(read("meta-data").contains("\"local-hostname\":\"db-1\""));
+
+        drop(fs);
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[test]
+    fn every_seed_revokes_the_keys_and_sudo_rules_of_the_previous_boot() {
+        // Even without any cloud_init: removing it must revoke everything.
+        let doc = render_user_data(&[], &[], None);
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
+        let bootcmd = yaml["bootcmd"][0].as_str().expect("a revoke command");
+        assert!(bootcmd.contains(MANAGED_KEY_MARKER), "{bootcmd}");
+        assert!(
+            bootcmd.contains("/home/*/.ssh/authorized_keys"),
+            "{bootcmd}"
+        );
+        assert!(
+            bootcmd.contains("rm -f /etc/sudoers.d/90-cloud-init-users"),
+            "{bootcmd}"
+        );
+    }
+
+    #[test]
+    fn an_empty_environment_still_writes_string_contents() {
+        let doc = render_user_data(&[], &[], None);
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
+        for file in yaml["write_files"].as_sequence().unwrap() {
+            assert!(file["content"].is_string(), "{doc}");
+        }
+    }
+
+    #[test]
+    fn the_image_grows_with_its_content() {
+        assert_eq!(cidata_image_bytes(100), 1024 * 1024);
+        assert!(cidata_image_bytes(2 * 1024 * 1024) >= 4 * 1024 * 1024);
     }
 }

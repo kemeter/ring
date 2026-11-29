@@ -37,7 +37,7 @@ You need all of these on the host:
 
    Despite the filename `vmlinux`, this is the EFI firmware, not a Linux kernel.
 
-5. **`mke2fs`**, to build the disk a VM gets its network, environment and mounts from: `apt install e2fsprogs` / `dnf install e2fsprogs`. It has to be on the `$PATH` of the Ring server; some distributions keep it in `/usr/sbin`.
+5. **`mke2fs`** (only with `cidata_format = "ext4"`, see below): `apt install e2fsprogs` / `dnf install e2fsprogs`. It has to be on the `$PATH` of the Ring server; some distributions keep it in `/usr/sbin`. The default vfat seed is built by Ring itself.
 
 6. **`socat`** (only if you publish ports): `apt install socat` / `dnf install socat`.
 
@@ -139,6 +139,10 @@ What Ring does:
 3. Boots the VM via Cloud Hypervisor's HTTP API
 4. Reconciles from the instance disks in `socket_dir` (no event stream from CH, so crash detection is bounded by the scheduler tick). A VM whose `cloud-hypervisor` process exits, or whose guest powers off, has ended: it is restarted on the [restart policy](/documentation/concepts/reconciliation#restart-policy)'s backoff curve, like a crashed container
 
+## Logging in (cloud-init)
+
+A stock cloud image has no password: cloud-init creates its users at first boot. Give the guest a hostname, SSH keys for its default user, extra users and a cloud-config of your own with `config.cloud_init`, and publish port 22 to reach it. See [`cloud_init`](/documentation/reference/manifest#cloud_init-log-in-to-a-vm).
+
 ## Persistent disk
 
 Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it.
@@ -153,7 +157,7 @@ One VM uses the disk at a time, so the deployment keeps one replica and is recre
 
 ## Environment variables (cloud-init)
 
-`environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive. At boot, cloud-init writes:
+`environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive: a FAT filesystem labelled `CIDATA`, the format stock cloud-init reads. For a guest kernel without vfat, set `cidata_format = "ext4"` under `[server.runtime.cloud_hypervisor]`; stock cloud-init ignores an ext4 seed, so the guest then needs its own way to read it. At boot, cloud-init writes:
 
 - `/etc/ring/env`: `KEY=value` lines, mode 0600
 - `/etc/profile.d/ring-env.sh`: `export` lines for interactive shells
