@@ -37,7 +37,7 @@ You need all of these on the host:
 
    Despite the filename `vmlinux`, this is the EFI firmware, not a Linux kernel.
 
-5. **`mke2fs`**, to build the disk a VM gets its network, environment and mounts from: `apt install e2fsprogs` / `dnf install e2fsprogs`. It has to be on the `$PATH` of the Ring server; some distributions keep it in `/usr/sbin`.
+5. **`mke2fs`** (only with `cidata_format = "ext4"`, see below): `apt install e2fsprogs` / `dnf install e2fsprogs`. It has to be on the `$PATH` of the Ring server; some distributions keep it in `/usr/sbin`. The default vfat seed is built by Ring itself.
 
 6. **`socat`** (only if you publish ports): `apt install socat` / `dnf install socat`.
 
@@ -153,7 +153,7 @@ One VM uses the disk at a time, so the deployment keeps one replica and is recre
 
 ## Environment variables (cloud-init)
 
-`environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive. At boot, cloud-init writes:
+`environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive: a FAT filesystem labelled `CIDATA`, the format stock cloud-init reads. For a guest kernel without vfat, set `cidata_format = "ext4"` under `[server.runtime.cloud_hypervisor]`; stock cloud-init ignores an ext4 seed, so the guest then needs its own way to read it. At boot, cloud-init writes:
 
 - `/etc/ring/env`: `KEY=value` lines, mode 0600
 - `/etc/profile.d/ring-env.sh`: `export` lines for interactive shells

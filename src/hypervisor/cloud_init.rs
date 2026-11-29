@@ -17,17 +17,30 @@
 //! guest must have cloud-init installed (true for every standard cloud image:
 //! Ubuntu Cloud, Fedora Cloud, Debian Cloud, Cirros, ...).
 //!
-//! The image is an ext4 filesystem labelled `CIDATA`, built with `mke2fs -d`
-//! (e2fsprogs, userspace — no mount, no root). NoCloud accepts any labelled
-//! filesystem; ext4 is chosen because minimal guest kernels (e.g. the
-//! Firecracker CI vmlinux) ship neither iso9660 nor vfat — only ext4, which is
-//! what the root disk uses — so an ISO/FAT datasource would be unmountable.
+//! The image is labelled `CIDATA`. cloud-init's NoCloud datasource only reads a
+//! `vfat` or `iso9660` filesystem with that label, so Cloud Hypervisor builds a
+//! FAT image by default: its guests boot through EFI and always have `vfat`.
+//! Some minimal guest kernels (the Firecracker CI vmlinux) ship neither vfat nor
+//! iso9660, only ext4; their init reads the ext4 `CIDATA` image Firecracker
+//! builds. [`CidataFormat`] picks between the two.
 
 use crate::hypervisor::error::RuntimeError;
 use crate::models::deployments::{Deployment, EnvValue};
+use serde::Deserialize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
+
+/// The filesystem of the cidata image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CidataFormat {
+    /// FAT, built in-process. The one stock cloud-init reads (with iso9660).
+    #[default]
+    Vfat,
+    /// ext4, built with `mke2fs -d`, for guest kernels without vfat.
+    Ext4,
+}
 
 /// How the guest reaches a mount's backing storage.
 ///
@@ -100,6 +113,7 @@ pub(crate) async fn build_cidata_iso(
     mounts: &[GuestMount],
     net: Option<&GuestNet>,
     output_dir: &Path,
+    format: CidataFormat,
 ) -> Result<PathBuf, RuntimeError> {
     // Filter to plain values. Any unresolved SecretRef at this stage is a
     // scheduler bug — secrets must already be resolved before reaching the
@@ -117,51 +131,100 @@ pub(crate) async fn build_cidata_iso(
         }
     }
 
-    // Stage the two files cloud-init's NoCloud expects on the ISO root.
-    let staging = output_dir.join(format!("{}.cidata", instance_id));
-    if staging.exists() {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-    }
-    tokio::fs::create_dir_all(&staging)
-        .await
-        .map_err(RuntimeError::Io)?;
-    // The user-data carries the environment in clear, secrets included: only
-    // the user Ring runs as may read it, on its way into the image as in it.
-    tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
-        .await
-        .map_err(RuntimeError::Io)?;
-
     let user_data = render_user_data(&envs, mounts, net);
     let meta_data = render_meta_data(instance_id);
 
-    tokio::fs::write(staging.join("user-data"), user_data)
-        .await
-        .map_err(RuntimeError::Io)?;
-    tokio::fs::write(staging.join("meta-data"), meta_data)
-        .await
-        .map_err(RuntimeError::Io)?;
-
-    // Build the NoCloud datasource as an ext4 image rather than ISO9660.
-    // NoCloud accepts any labelled filesystem, but minimal guest kernels (e.g.
-    // the Firecracker CI vmlinux) ship neither iso9660 nor vfat — only ext4 (it's
-    // what the root disk uses), so an ISO/FAT cidata fails to mount and the guest
-    // never gets its network config. The file keeps the `.cidata.iso` name for
-    // callers that reference it, but its content is ext4 labelled CIDATA.
+    // The file keeps the `.cidata.iso` name callers reference, whatever its
+    // filesystem.
     let img_path = output_dir.join(format!("{}.cidata.iso", instance_id));
     if img_path.exists() {
         let _ = tokio::fs::remove_file(&img_path).await;
     }
-    let img_str = img_path
-        .to_str()
-        .ok_or_else(|| RuntimeError::Other(format!("non-UTF-8 cidata path: {:?}", img_path)))?;
-    // Created private before mke2fs fills it, which keeps the existing mode.
+    // The user-data carries the environment in clear, secrets included: the
+    // image is created private, and the builders keep its mode.
     create_private(&img_path).map_err(RuntimeError::Io)?;
 
-    let result = build_ext4_cidata(img_str, &staging).await;
-    let _ = tokio::fs::remove_dir_all(&staging).await;
-    result?;
+    match format {
+        CidataFormat::Vfat => {
+            let path = img_path.clone();
+            tokio::task::spawn_blocking(move || {
+                build_vfat_cidata(
+                    &path,
+                    &[
+                        ("user-data", user_data.as_bytes()),
+                        ("meta-data", meta_data.as_bytes()),
+                    ],
+                )
+            })
+            .await
+            .map_err(|e| RuntimeError::Other(format!("cidata build task failed: {e}")))?
+            .map_err(|e| RuntimeError::Other(format!("cannot build the vfat cidata: {e}")))?;
+        }
+        CidataFormat::Ext4 => {
+            // mke2fs seeds the filesystem from a directory.
+            let staging = output_dir.join(format!("{}.cidata", instance_id));
+            if staging.exists() {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+            }
+            tokio::fs::create_dir_all(&staging)
+                .await
+                .map_err(RuntimeError::Io)?;
+            // Only the user Ring runs as may read the staged files either.
+            tokio::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700))
+                .await
+                .map_err(RuntimeError::Io)?;
+            let staged = async {
+                tokio::fs::write(staging.join("user-data"), user_data).await?;
+                tokio::fs::write(staging.join("meta-data"), meta_data).await
+            }
+            .await
+            .map_err(RuntimeError::Io);
+            let img_str = img_path.to_str().ok_or_else(|| {
+                RuntimeError::Other(format!("non-UTF-8 cidata path: {:?}", img_path))
+            });
+            let result = match (staged, img_str) {
+                (Ok(()), Ok(img_str)) => build_ext4_cidata(img_str, &staging).await,
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            };
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            result?;
+        }
+    }
 
     Ok(img_path)
+}
+
+/// Size of the vfat cidata image: FAT12, room for the two small text files.
+const VFAT_CIDATA_BYTES: u64 = 1024 * 1024;
+
+/// Fill `img` (an existing, empty file) with a FAT filesystem labelled `CIDATA`
+/// holding `files` at its root. Built in-process: no mount, no root, no tool on
+/// the host.
+fn build_vfat_cidata(img: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut disk = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)?;
+    disk.set_len(VFAT_CIDATA_BYTES)?;
+    fatfs::format_volume(
+        &mut disk,
+        fatfs::FormatVolumeOptions::new()
+            .fat_type(fatfs::FatType::Fat12)
+            .volume_label(*b"CIDATA     "),
+    )?;
+    let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new())?;
+    {
+        let root = fs.root_dir();
+        for (name, content) in files {
+            let mut file = root.create_file(name)?;
+            file.truncate()?;
+            file.write_all(content)?;
+        }
+    }
+    fs.unmount()?;
+    disk.sync_all()
 }
 
 /// Create an empty file only its owner can read and write (0600), whatever
@@ -178,13 +241,8 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Create an ext4 image labelled `CIDATA` containing the staged user-data and
-/// meta-data, using `mke2fs -d` — no mounting, no root.
-///
-/// ext4 is chosen over ISO9660/vfat because it's the one filesystem every Linux
-/// guest kernel can mount (it's what the root disk uses). Minimal microVM
-/// kernels (e.g. the Firecracker CI vmlinux) frequently ship neither iso9660
-/// nor vfat, leaving the NoCloud datasource unreadable; ext4 always works.
-/// NoCloud locates the datasource by the `CIDATA` label regardless of fs type.
+/// meta-data, using `mke2fs -d`: no mounting, no root. For guest kernels that
+/// have ext4 (their root filesystem) but neither vfat nor iso9660.
 async fn build_ext4_cidata(img_str: &str, staging: &Path) -> Result<(), RuntimeError> {
     let staging_str = staging
         .to_str()
@@ -605,15 +663,21 @@ mod tests {
             false,
         )];
 
-        let iso = build_cidata_iso("ch-cidata-test", &dep, &mounts, None, &dir)
-            .await
-            .expect("e2fsprogs should produce a cidata image");
+        let iso = build_cidata_iso(
+            "ch-cidata-test",
+            &dep,
+            &mounts,
+            None,
+            &dir,
+            CidataFormat::Ext4,
+        )
+        .await
+        .expect("e2fsprogs should produce a cidata image");
 
         let meta = tokio::fs::metadata(&iso).await.unwrap();
         assert!(meta.is_file(), "cidata should be a file");
         assert!(meta.len() > 0, "cidata should not be empty");
-        // The datasource is an ext4 image (not ISO9660): minimal guest kernels
-        // ship neither iso9660 nor vfat, only ext4. The ext4 superblock starts
+        // The ext4 format, for guest kernels without vfat. The ext4 superblock starts
         // at byte 1024; its magic 0xEF53 (little-endian) sits at offset 0x38
         // within it (file offset 0x438), and the 16-byte volume label
         // (s_volume_name) at offset 0x78 (file offset 0x478).
@@ -655,11 +719,87 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
 
         let dep = empty_deployment("ch-cidata-empty");
-        let iso = build_cidata_iso("ch-cidata-empty", &dep, &[], None, &dir)
+        let iso = build_cidata_iso("ch-cidata-empty", &dep, &[], None, &dir, CidataFormat::Ext4)
             .await
             .expect("empty cidata should still build");
         assert!(iso.exists());
 
         tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_default_cidata_is_a_private_vfat_image_cloud_init_can_read() {
+        let dir = std::env::temp_dir().join(format!("ring-cidata-vfat-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let mut dep = empty_deployment("ch-cidata-vfat");
+        dep.environment
+            .insert("GREETING".to_string(), EnvValue::Plain("hello".to_string()));
+
+        let iso = build_cidata_iso(
+            "ch-cidata-vfat",
+            &dep,
+            &[],
+            None,
+            &dir,
+            CidataFormat::default(),
+        )
+        .await
+        .expect("the vfat cidata builds without any host tool");
+
+        let mode = std::fs::metadata(&iso).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the seed holds the environment in clear");
+
+        // Read it back as a FAT filesystem: label and both files.
+        {
+            use std::io::Read;
+            let disk = std::fs::File::open(&iso).unwrap();
+            let fs = fatfs::FileSystem::new(disk, fatfs::FsOptions::new()).unwrap();
+            assert_eq!(fs.volume_label().trim_end(), "CIDATA");
+            let root = fs.root_dir();
+            let mut user_data = String::new();
+            root.open_file("user-data")
+                .unwrap()
+                .read_to_string(&mut user_data)
+                .unwrap();
+            assert!(user_data.starts_with("#cloud-config"), "{user_data}");
+            let mut meta_data = String::new();
+            root.open_file("meta-data")
+                .unwrap()
+                .read_to_string(&mut meta_data)
+                .unwrap();
+            assert!(
+                meta_data.contains("instance-id: ch-cidata-vfat"),
+                "{meta_data}"
+            );
+        }
+
+        // cloud-init finds its seed with blkid: TYPE=vfat and LABEL=CIDATA.
+        if let Ok(out) = std::process::Command::new("blkid")
+            .args(["-p", "-o", "export"])
+            .arg(&iso)
+            .output()
+            && out.status.success()
+        {
+            let probe = String::from_utf8_lossy(&out.stdout);
+            assert!(probe.contains("TYPE=vfat"), "{probe}");
+            assert!(probe.contains("LABEL=CIDATA"), "{probe}");
+        }
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[test]
+    fn the_cidata_format_reads_from_config() {
+        #[derive(serde::Deserialize)]
+        struct Section {
+            cidata_format: CidataFormat,
+        }
+        let parse = |v: &str| {
+            toml::from_str::<Section>(&format!("cidata_format = \"{v}\"")).map(|s| s.cidata_format)
+        };
+        assert_eq!(parse("vfat").unwrap(), CidataFormat::Vfat);
+        assert_eq!(parse("ext4").unwrap(), CidataFormat::Ext4);
+        assert!(parse("iso9660").is_err());
+        assert_eq!(CidataFormat::default(), CidataFormat::Vfat);
     }
 }

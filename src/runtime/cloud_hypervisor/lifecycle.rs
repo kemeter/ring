@@ -45,6 +45,8 @@ pub(crate) struct CloudHypervisorRuntimeConfig {
     pub max_console_log_bytes: u64,
     /// How many rotated backups to keep alongside the live console log.
     pub max_console_log_backups: u32,
+    /// Filesystem of the cloud-init seed attached to each VM.
+    pub cidata_format: crate::hypervisor::cloud_init::CidataFormat,
 }
 
 impl Default for CloudHypervisorRuntimeConfig {
@@ -57,6 +59,7 @@ impl Default for CloudHypervisorRuntimeConfig {
             seccomp: None,
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
+            cidata_format: Default::default(),
         }
     }
 }
@@ -93,6 +96,7 @@ impl CloudHypervisorRuntimeConfig {
             max_console_log_backups: user
                 .max_console_log_backups
                 .unwrap_or(defaults.max_console_log_backups),
+            cidata_format: user.cidata_format.unwrap_or(defaults.cidata_format),
         }
     }
 }
@@ -670,6 +674,7 @@ impl CloudHypervisorLifecycle {
                 &guest_mounts,
                 guest_net.as_ref(),
                 &socket_dir,
+                self.config.cidata_format,
             )
             .await?;
             disks.push(DiskConfig {
@@ -1601,6 +1606,7 @@ mod tests {
             seccomp: None,
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
+            cidata_format: Default::default(),
         };
         (CloudHypervisorLifecycle::new(cfg), socket_dir)
     }

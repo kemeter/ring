@@ -426,6 +426,9 @@ pub(crate) struct CloudHypervisorConfig {
     /// How many rotated console log backups to keep alongside the live file
     /// (`.console.log.1`, `.console.log.2`, ...). Defaults to 3.
     pub(crate) max_console_log_backups: Option<u32>,
+    /// Filesystem of the cloud-init seed: `vfat` (default), which stock
+    /// cloud-init reads, or `ext4` for guest kernels without vfat.
+    pub(crate) cidata_format: Option<crate::hypervisor::cloud_init::CidataFormat>,
 }
 
 /// User-facing configuration for the Firecracker runtime. Parsed from the

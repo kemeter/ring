@@ -84,10 +84,15 @@ cleanup_ch() {
   fi
 }
 
-# Copy the files of a cidata image, an ext4 filesystem, into a new directory.
+# Copy the files of a cidata image into a new directory. The image is vfat by
+# default (read with mtools' mcopy), or ext4 with `cidata_format = "ext4"`.
 extract_cidata() {
   mkdir -p "$2"
-  debugfs -R "rdump / $2" "$1" > /dev/null 2>&1
+  if blkid -p -o value -s TYPE "$1" 2>/dev/null | grep -qx vfat; then
+    mcopy -n -i "$1" ::user-data ::meta-data "$2"/ > /dev/null 2>&1
+  else
+    debugfs -R "rdump / $2" "$1" > /dev/null 2>&1
+  fi
 }
 
 setup_ch() {

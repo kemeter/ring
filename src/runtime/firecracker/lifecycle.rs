@@ -891,6 +891,8 @@ impl FirecrackerLifecycle {
                 &guest_mounts,
                 guest_net.as_ref(),
                 &socket_dir,
+                // Its guest kernels may lack vfat; their init reads ext4.
+                crate::hypervisor::cloud_init::CidataFormat::Ext4,
             )
             .await
             .map_err(|e| e.to_string())?;

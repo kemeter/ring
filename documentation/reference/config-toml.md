@@ -255,6 +255,7 @@ Both are required: a deployment requesting host auth on a runtime that did not a
 | `seccomp` | string | unset (CH default: kill on violation) | Forwarded to `cloud-hypervisor --seccomp`. Accepts `"true"`, `"false"`, `"log"`. Set to `"false"` only on hosts where the kernel uses syscalls not whitelisted by CH (otherwise VMs die with `SIGSYS`) |
 | `max_console_log_bytes` | int | `10485760` (10 MiB) | Size at which a per-VM console log is rotated. `0` disables rotation |
 | `max_console_log_backups` | int | `3` | How many rotated backups (`<id>.console.log.1`, `.2`, …) to keep |
+| `cidata_format` | string | `"vfat"` | Filesystem of the cloud-init seed attached to each VM. `"vfat"` is what stock cloud-init reads; `"ext4"` is for guest kernels without vfat, and needs `mke2fs` |
 
 ### `[server.runtime.firecracker]`
 
