@@ -22,6 +22,29 @@ The upgrade sets every namespace that holds such a deployment to `privileged`, s
 default = "privileged"
 ```
 
+### VM images
+
+A Cloud Hypervisor or Firecracker deployment boots on a file of the host, which any namespace could pick, down to another namespace's disk. Below the `privileged` level, a VM's `image` must now lie under the new `[server.admission] allowed_image_paths` (its real path, links resolved), kept apart from `allowed_host_paths` so an image directory is never bindable by a container. The upgrade sets to `privileged` every namespace running a VM that follows the server default, so nothing stops; a namespace whose level you set yourself keeps it, and its VMs stop starting until their images are allowed.
+
+Keep your VM images in a directory of their own, allow it, and lower the pinned namespaces:
+
+```toml
+[server.admission]
+allowed_image_paths = ["/var/lib/ring/images"]
+```
+
+```bash
+ring namespace update <namespace> --security-level baseline
+```
+
+### VM network isolation
+
+A VM with a network used to start even when Ring could not isolate it from the other guests and the host (without `CAP_NET_ADMIN`, the iptables rules failed with a warning). It is now refused with `guest_isolation_unavailable`. Run Ring with `CAP_NET_ADMIN` (see the runtime pages), or, on a development host only, set `allow_unisolated_guests = true` under `[server.runtime.cloud_hypervisor]` or `[server.runtime.firecracker]`.
+
+### Firecracker squashfs guests
+
+`ring-init` no longer writes environment values into the world-readable `/etc/profile.d/ring-env.sh`. Install the `ring-init` of this release in `init_path`.
+
 ### containerd named volumes
 
 On containerd, a named volume is now a directory per namespace, `/var/lib/ring/volumes/<namespace>/<name>`, which Ring creates. It used to be `/var/lib/ring/volumes/<name>`, shared by every namespace naming it, and Ring never created it: a deployment mounting one only started once the directory was made by hand. If you made such directories, move each one under the namespace of the deployments that mount it before upgrading:

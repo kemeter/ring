@@ -145,6 +145,19 @@ impl std::fmt::Display for ClientError {
     }
 }
 
+/// How long a call to the Cloud Hypervisor API may take: a query of the VM's
+/// state is quick, an action on it (create, boot, shutdown, delete) may take
+/// longer on a loaded host, within the scheduler's apply budget. Short in
+/// tests, so the timeout test does not wait.
+#[cfg(not(test))]
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(test))]
+const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(test)]
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl CloudHypervisorClient {
     pub fn new(socket_path: &str) -> Self {
         Self {
@@ -152,7 +165,33 @@ impl CloudHypervisorClient {
         }
     }
 
+    /// Every call to the VMM's API is bounded: a socket that accepts and never
+    /// answers (a wedged VMM, or a socket that is not Cloud Hypervisor's) must
+    /// not hold the caller, which may be the scheduler or a listing request,
+    /// forever.
     async fn request(
+        &self,
+        method: Method,
+        endpoint: &str,
+        body: Option<String>,
+    ) -> Result<String, ClientError> {
+        let limit = if method == Method::GET {
+            QUERY_TIMEOUT
+        } else {
+            ACTION_TIMEOUT
+        };
+        tokio::time::timeout(limit, self.send(method, endpoint, body))
+            .await
+            .map_err(|_| {
+                ClientError::Http(format!(
+                    "no answer from {} within {}s",
+                    self.socket_path,
+                    limit.as_secs()
+                ))
+            })?
+    }
+
+    async fn send(
         &self,
         method: Method,
         endpoint: &str,
@@ -240,5 +279,31 @@ impl CloudHypervisorClient {
     pub async fn ping(&self) -> Result<(), ClientError> {
         self.request(Method::PUT, "/api/v1/vmm.ping", None).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_socket_that_never_answers_times_out() {
+        let dir = std::env::temp_dir().join(format!("ring-ch-client-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mute.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        // Accept and hold the connection without ever answering.
+        let _held = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let client = CloudHypervisorClient::new(path.to_str().unwrap());
+        let result = client.info().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(result, Err(ClientError::Http(ref m)) if m.contains("no answer")),
+            "{result:?}"
+        );
     }
 }

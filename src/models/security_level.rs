@@ -130,11 +130,14 @@ fn runs_on_the_host_kernel(runtime: &str) -> bool {
 
 /// Everything in `deployment` that `level` does not allow, empty when it is
 /// admitted. A bind volume whose source lies under one of `allowed_host_paths`
-/// is allowed at every level.
+/// is allowed at every level, and so is a VM whose image lies under one of
+/// `allowed_image_paths`. The two lists are kept apart: a directory a VM may
+/// boot from must not become one a container may bind, and write to.
 pub(crate) fn breaches(
     deployment: &Deployment,
     level: SecurityLevel,
     allowed_host_paths: &[HostPathPrefix],
+    allowed_image_paths: &[HostPathPrefix],
 ) -> Vec<Breach> {
     let mut breaches = Vec::new();
     if level == SecurityLevel::Privileged {
@@ -191,23 +194,30 @@ pub(crate) fn breaches(
         });
     }
 
-    // A persistent disk gives the guest write access to a host file or device,
-    // like a bind volume. Its real path is checked, so a link under an allowed
-    // path cannot lead elsewhere.
-    if deployment
-        .config
-        .as_ref()
-        .is_some_and(|c| c.persistent_disk)
-    {
+    // A VM boots on a host file: a private copy of it, or the file itself with
+    // a persistent disk. Either way the guest reads (and with a persistent
+    // disk writes) that file, so it must lie under the allowed image paths.
+    // Its real path is checked, so a link under an allowed path cannot lead
+    // elsewhere.
+    if !runs_on_the_host_kernel(&deployment.runtime) {
         let real = std::fs::canonicalize(&deployment.image)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| deployment.image.clone());
-        if !allowed_host_paths.iter().any(|prefix| prefix.holds(&real)) {
+        if !allowed_image_paths.iter().any(|prefix| prefix.holds(&real)) {
+            let what = if deployment
+                .config
+                .as_ref()
+                .is_some_and(|c| c.persistent_disk)
+            {
+                "boots on and writes a file of the host (persistent disk)"
+            } else {
+                "boots on a copy of a file of the host"
+            };
             breaches.push(Breach {
-                field: "config.persistent_disk".to_string(),
-                code: "deployment.config.persistent_disk.forbidden",
+                field: "image".to_string(),
+                code: "deployment.image.forbidden",
                 message: format!(
-                    "a persistent disk gives the VM write access to a file of the host, which the {level} level of namespace '{}' does not allow outside the allowed host paths",
+                    "a VM {what}, which the {level} level of namespace '{}' allows only under the allowed image paths",
                     deployment.namespace
                 ),
             });
@@ -299,7 +309,7 @@ mod tests {
     }
 
     fn codes(deployment: &Deployment, level: SecurityLevel) -> Vec<&'static str> {
-        breaches(deployment, level, &[])
+        breaches(deployment, level, &[], &[])
             .iter()
             .map(|b| b.code)
             .collect()
@@ -320,12 +330,12 @@ mod tests {
 
     #[test]
     fn privileged_admits_everything() {
-        assert!(breaches(&reaching_the_host(), SecurityLevel::Privileged, &[]).is_empty());
+        assert!(breaches(&reaching_the_host(), SecurityLevel::Privileged, &[], &[]).is_empty());
     }
 
     #[test]
     fn baseline_refuses_each_way_to_the_host() {
-        let found = breaches(&reaching_the_host(), SecurityLevel::Baseline, &[]);
+        let found = breaches(&reaching_the_host(), SecurityLevel::Baseline, &[], &[]);
         let fields: Vec<&str> = found.iter().map(|b| b.field.as_str()).collect();
         assert_eq!(
             fields,
@@ -364,9 +374,33 @@ mod tests {
     fn restricted_leaves_the_user_of_a_virtual_machine_alone() {
         let vm = Deployment {
             runtime: "cloud-hypervisor".to_string(),
+            image: "/var/lib/ring/images/vm.raw".to_string(),
             ..deployment()
         };
-        assert!(codes(&vm, SecurityLevel::Restricted).is_empty());
+        let images = allowed(&["/var/lib/ring/images"]);
+        assert!(breaches(&vm, SecurityLevel::Restricted, &[], &images).is_empty());
+    }
+
+    #[test]
+    fn a_vm_image_is_refused_outside_the_allowed_host_paths() {
+        let images = allowed(&["/var/lib/ring/images"]);
+        for runtime in ["cloud-hypervisor", "firecracker"] {
+            let vm = Deployment {
+                runtime: runtime.to_string(),
+                image: "/srv/tenant-b/disk.raw".to_string(),
+                ..deployment()
+            };
+            for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
+                let found: Vec<_> = breaches(&vm, level, &[], &images)
+                    .into_iter()
+                    .map(|b| b.code)
+                    .collect();
+                assert_eq!(found, ["deployment.image.forbidden"], "{runtime} {level}");
+            }
+            assert!(breaches(&vm, SecurityLevel::Privileged, &[], &[]).is_empty());
+        }
+        // A container image is a registry reference, not a host file.
+        assert!(breaches(&deployment(), SecurityLevel::Baseline, &[], &[]).is_empty());
     }
 
     fn binding(source: &str) -> Deployment {
@@ -404,22 +438,29 @@ mod tests {
     fn a_persistent_disk_is_refused_outside_the_allowed_host_paths() {
         let disks = allowed(&["/var/lib/ring/disks"]);
         for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
-            let found: Vec<_> = breaches(&persistent_vm("/etc/shadow"), level, &disks)
+            let found: Vec<_> = breaches(&persistent_vm("/etc/shadow"), level, &[], &disks)
                 .into_iter()
                 .map(|b| b.code)
                 .collect();
             assert!(
-                found.contains(&"deployment.config.persistent_disk.forbidden"),
+                found.contains(&"deployment.image.forbidden"),
                 "{level}: {found:?}"
             );
             assert!(
-                breaches(&persistent_vm("/var/lib/ring/disks/db.raw"), level, &disks).is_empty()
+                breaches(
+                    &persistent_vm("/var/lib/ring/disks/db.raw"),
+                    level,
+                    &[],
+                    &disks
+                )
+                .is_empty()
             );
         }
         assert!(
             breaches(
                 &persistent_vm("/etc/shadow"),
                 SecurityLevel::Privileged,
+                &[],
                 &[]
             )
             .is_empty()
@@ -437,16 +478,41 @@ mod tests {
         let found: Vec<_> = breaches(
             &persistent_vm(dir.join("disks/db.raw").to_str().unwrap()),
             SecurityLevel::Baseline,
+            &[],
             &disks,
         )
         .into_iter()
         .map(|b| b.code)
         .collect();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            found.contains(&"deployment.config.persistent_disk.forbidden"),
-            "{found:?}"
-        );
+        assert!(found.contains(&"deployment.image.forbidden"), "{found:?}");
+    }
+
+    #[test]
+    fn an_image_directory_does_not_open_a_bind_and_a_bind_directory_no_image() {
+        let images = allowed(&["/var/lib/ring/images"]);
+        // A container may not bind, and write to, the images other VMs boot.
+        let found: Vec<_> = breaches(
+            &binding("/var/lib/ring/images"),
+            SecurityLevel::Baseline,
+            &[],
+            &images,
+        )
+        .into_iter()
+        .map(|b| b.code)
+        .collect();
+        assert_eq!(found, ["deployment.volumes.bind.forbidden"]);
+        // And a bind directory is no image source.
+        let vm = Deployment {
+            runtime: "cloud-hypervisor".to_string(),
+            image: "/var/lib/ring/images/vm.raw".to_string(),
+            ..deployment()
+        };
+        let found: Vec<_> = breaches(&vm, SecurityLevel::Baseline, &images, &[])
+            .into_iter()
+            .map(|b| b.code)
+            .collect();
+        assert_eq!(found, ["deployment.image.forbidden"]);
     }
 
     #[test]
@@ -454,7 +520,7 @@ mod tests {
         let zerofs = allowed(&["/mnt/zerofs"]);
         for source in ["/mnt/zerofs", "/mnt/zerofs/acme/files", "/mnt/zerofs/acme/"] {
             for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
-                let found: Vec<_> = breaches(&binding(source), level, &zerofs)
+                let found: Vec<_> = breaches(&binding(source), level, &zerofs, &[])
                     .into_iter()
                     .map(|b| b.code)
                     .collect();
@@ -479,7 +545,7 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                breaches(&binding(source), SecurityLevel::Baseline, &zerofs)
+                breaches(&binding(source), SecurityLevel::Baseline, &zerofs, &[])
                     .into_iter()
                     .map(|b| b.code)
                     .collect::<Vec<_>>(),

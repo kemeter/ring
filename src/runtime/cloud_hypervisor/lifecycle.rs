@@ -47,6 +47,8 @@ pub(crate) struct CloudHypervisorRuntimeConfig {
     pub max_console_log_backups: u32,
     /// Filesystem of the cloud-init seed attached to each VM.
     pub cidata_format: crate::hypervisor::cloud_init::CidataFormat,
+    /// Start a VM with a network even without guest isolation.
+    pub allow_unisolated_guests: bool,
 }
 
 impl Default for CloudHypervisorRuntimeConfig {
@@ -60,6 +62,7 @@ impl Default for CloudHypervisorRuntimeConfig {
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
             cidata_format: Default::default(),
+            allow_unisolated_guests: false,
         }
     }
 }
@@ -97,9 +100,26 @@ impl CloudHypervisorRuntimeConfig {
                 .max_console_log_backups
                 .unwrap_or(defaults.max_console_log_backups),
             cidata_format: user.cidata_format.unwrap_or(defaults.cidata_format),
+            allow_unisolated_guests: user
+                .allow_unisolated_guests
+                .unwrap_or(defaults.allow_unisolated_guests),
         }
     }
 }
+
+/// The instance a file of the socket directory belongs to, and what the file
+/// is: `ch-1234-abcd.virtiofs-0.sock` is `("ch-1234-abcd", ".virtiofs-0.sock")`.
+/// Instance ids hold no dot, so everything from the first dot on names the
+/// file's role.
+fn split_instance_file(name: &str) -> Option<(&str, &str)> {
+    let dot = name.find('.')?;
+    (dot > 0).then(|| name.split_at(dot))
+}
+
+/// Disks are always raw images, said explicitly: left to autodetection, Cloud
+/// Hypervisor would open a QCOW2 image, and the backing file it names,
+/// wherever that lies on the host.
+const RAW_IMAGE: &str = "Raw";
 
 pub struct CloudHypervisorLifecycle {
     config: CloudHypervisorRuntimeConfig,
@@ -234,11 +254,13 @@ impl CloudHypervisorLifecycle {
 
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with(&prefix) || !name.ends_with(".sock") {
-                continue;
-            }
-
-            let instance_id = name.trim_end_matches(".sock").to_string();
+            // Only a VM's API socket, `<instance>.sock`: the instance's other
+            // sockets (`<instance>.virtiofs-N.sock`, the vsock) do not speak
+            // the Cloud Hypervisor API, and a request to them would hang.
+            let instance_id = match split_instance_file(&name) {
+                Some((id, ".sock")) if id.starts_with(&prefix) => id.to_string(),
+                _ => continue,
+            };
             let socket_str = match entry.path().to_str() {
                 Some(s) => s.to_string(),
                 None => continue,
@@ -433,6 +455,7 @@ impl CloudHypervisorLifecycle {
         if !base_image.exists() {
             return Err(RuntimeError::ImageNotFound(deployment.image.clone()));
         }
+        crate::hypervisor::persistent_disk::check_bootable(&base_image)?;
 
         // Pre-check every published port before doing any expensive work
         // (image copy, virtiofsd spawn, VM boot). Mirrors docker compose's
@@ -455,6 +478,13 @@ impl CloudHypervisorLifecycle {
         // an opaque "Cannot allocate memory". Catch it here with a clear
         // need/have message instead.
         let admission = crate::hypervisor::resources::check_host_memory(deployment)?;
+
+        // A VM with a network is isolated from the other guests and the host's
+        // networks, or not started (see `require_isolation`). Checked before
+        // anything is spawned, so a refusal leaves nothing to clean up.
+        if !deployment.ports.is_empty() {
+            crate::hypervisor::host_nat::require_isolation(self.config.allow_unisolated_guests)?;
+        }
 
         let instance_image = self.instance_image_path(instance_id);
         let persistent = deployment
@@ -660,7 +690,7 @@ impl CloudHypervisorLifecycle {
         let mut disks = vec![DiskConfig {
             path: Self::path_str(&instance_image)?.to_string(),
             readonly: Some(false),
-            image_type: None,
+            image_type: Some(RAW_IMAGE.to_string()),
         }];
         if crate::hypervisor::cloud_init::seed_needed(
             deployment,
@@ -680,7 +710,7 @@ impl CloudHypervisorLifecycle {
             disks.push(DiskConfig {
                 path: Self::path_str(&iso_path)?.to_string(),
                 readonly: Some(true),
-                image_type: None,
+                image_type: Some(RAW_IMAGE.to_string()),
             });
         }
 
@@ -692,7 +722,7 @@ impl CloudHypervisorLifecycle {
                 // tap: idempotent, scoped to the whole guest supernet, so it is
                 // a no-op after the first VM on this host. Without it a CH guest
                 // resolved nothing, while an equivalent Firecracker guest did.
-                crate::hypervisor::host_nat::ensure_outbound_nat();
+                let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
                 NetConfig {
                     tap: Some(n.tap_name.clone()),
                     ip: Some(n.host_ip.clone()),
@@ -770,8 +800,14 @@ impl CloudHypervisorLifecycle {
 
         // `create_vm` created the tap: guard its source address before the
         // guest can send anything.
-        if let Some(n) = &net_alloc {
-            crate::hypervisor::host_nat::guard_tap_source(&n.tap_name);
+        if let Some(n) = &net_alloc
+            && let Err(e) = crate::hypervisor::host_nat::guard_tap_source(&n.tap_name)
+        {
+            if !self.config.allow_unisolated_guests {
+                self.stop_vm(instance_id).await;
+                return Err(RuntimeError::GuestIsolationUnavailable(e));
+            }
+            warn!("{e}; starting the guest anyway (allow_unisolated_guests = true)");
         }
 
         if let Err(e) = client.boot_vm().await {
@@ -902,33 +938,11 @@ impl CloudHypervisorLifecycle {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            // Derive the instance_id by stripping the first suffix
-            // (`.raw`, `.console.log`, `.shares`, `.vsock`, `.sock`, etc.).
-            // Rotated console logs end in `.console.log.<N>` — strip the
-            // numeric tail before matching.
-            let stripped_rotation = match name.rfind('.') {
-                Some(idx) if name[idx + 1..].chars().all(|c| c.is_ascii_digit()) => {
-                    let head = &name[..idx];
-                    if head.ends_with(".console.log") {
-                        head
-                    } else {
-                        name.as_str()
-                    }
-                }
-                _ => name.as_str(),
-            };
-            for suffix in [
-                ".sock",
-                ".raw",
-                ".console.log",
-                ".cidata.iso",
-                ".vsock",
-                ".shares",
-            ] {
-                if let Some(id) = stripped_rotation.strip_suffix(suffix) {
-                    seen_ids.insert(id.to_string());
-                    break;
-                }
+            // Every file of an instance is named `<instance>.<what>`, the
+            // instance id holding no dot: a VM socket, its disk, console log
+            // and rotations, seed, vsock, shares, virtio-fs sockets.
+            if let Some((id, _)) = split_instance_file(&name) {
+                seen_ids.insert(id.to_string());
             }
         }
         for instance_id in seen_ids {
@@ -954,6 +968,10 @@ impl CloudHypervisorLifecycle {
         if let Err(e) = tokio::fs::remove_file(&cidata_iso).await {
             debug!("Failed to remove cidata ISO {:?}: {}", cidata_iso, e);
         }
+        crate::hypervisor::cloud_init::remove_seed_leftovers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
 
         let console_log = self.console_log_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&console_log).await {
@@ -1011,9 +1029,7 @@ impl CloudHypervisorLifecycle {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            if let Some(id) = name
-                .strip_suffix(".raw")
-                .or_else(|| name.strip_suffix(".sock"))
+            if let Some((id, ".raw" | ".sock")) = split_instance_file(&name)
                 && !ids.iter().any(|known| known == id)
             {
                 ids.push(id.to_string());
@@ -1607,6 +1623,7 @@ mod tests {
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
             cidata_format: Default::default(),
+            allow_unisolated_guests: false,
         };
         (CloudHypervisorLifecycle::new(cfg), socket_dir)
     }
@@ -1927,5 +1944,41 @@ mod tests {
 
         drop(live);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_a_vm_api_socket_names_an_instance() {
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.sock"),
+            Some(("ch-1234-abcd", ".sock"))
+        );
+        // A virtio-fs socket belongs to the instance but is not its API socket.
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.virtiofs-0.sock"),
+            Some(("ch-1234-abcd", ".virtiofs-0.sock"))
+        );
+        assert_eq!(
+            split_instance_file("ch-1234-abcd.console.log.2"),
+            Some(("ch-1234-abcd", ".console.log.2"))
+        );
+        assert_eq!(split_instance_file("volumes"), None);
+        assert_eq!(split_instance_file(".hidden"), None);
+    }
+
+    #[tokio::test]
+    async fn the_scan_never_talks_to_a_virtiofs_socket() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        // A listener that accepts and never answers, like virtiofsd.
+        let path = dir.join("ch-deadbeef-1111.virtiofs-0.sock");
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+
+        let scanned = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            lc.scan_instances("deadbeef", &[]),
+        )
+        .await
+        .expect("the scan must not hang on a virtio-fs socket");
+        assert!(scanned.is_empty(), "{scanned:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

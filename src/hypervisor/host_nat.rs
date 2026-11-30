@@ -20,11 +20,14 @@
 //! Implemented by shelling out to `iptables`: unlike `ip tuntap` (which needs
 //! the *ambient* capability set to work in a child process), iptables performs
 //! its netfilter syscalls itself and inherits ring-server's effective
-//! `CAP_NET_ADMIN`. Failures are logged, not fatal — a VM that can't reach the
-//! Internet still boots and serves inbound traffic.
+//! `CAP_NET_ADMIN`. A NAT failure is logged, not fatal: a VM that can't reach
+//! the Internet still boots and serves inbound traffic. An isolation failure
+//! is fatal for a VM with a network, unless the runtime is configured with
+//! `allow_unisolated_guests` (see [`require_isolation`]): a guest left free to
+//! reach the other guests and the host's networks is not a safe default.
 
 use std::process::Command;
-use std::sync::Once;
+use std::sync::OnceLock;
 use tracing::{info, warn};
 
 /// The guest supernet every per-instance /30 is carved from.
@@ -48,41 +51,72 @@ const BLOCKED_RANGES: [&str; 4] = [
     "169.254.0.0/16",
 ];
 
-static ENSURE_ONCE: Once = Once::new();
+/// Whether this process isolated the guest network, decided once (the rules
+/// are global, not per VM).
+static ISOLATION: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Ensure outbound NAT for the guest supernet is in place. Idempotent and
-/// cheap; safe to call on every VM start. Runs its actual work only once per
-/// ring-server process (the rules are global, not per-VM).
-pub(crate) fn ensure_outbound_nat() {
-    ENSURE_ONCE.call_once(|| {
-        // iptables shells out, and the nf_tables backend needs CAP_NET_ADMIN in
-        // the *ambient* set to work in that child — a child does NOT inherit the
-        // parent's permitted/effective caps (same gotcha tap.rs documents for
-        // `ip`). setcap only fills permitted/effective, so we raise NET_ADMIN
-        // into the ambient set here, once, so the forked iptables inherits it.
-        if let Err(e) = raise_ambient_net_admin() {
-            warn!("could not raise ambient CAP_NET_ADMIN: {e} (iptables may be denied)");
+/// Ensure outbound NAT and guest isolation for the guest supernet are in
+/// place. Idempotent and cheap; safe to call on every VM start. Runs its
+/// actual work only once per ring-server process (the rules are global, not
+/// per VM). Returns whether the guests are isolated.
+pub(crate) fn ensure_outbound_nat() -> Result<(), String> {
+    ISOLATION
+        .get_or_init(|| {
+            // iptables shells out, and the nf_tables backend needs CAP_NET_ADMIN in
+            // the *ambient* set to work in that child: a child does NOT inherit the
+            // parent's permitted/effective caps (same gotcha tap.rs documents for
+            // `ip`). setcap only fills permitted/effective, so we raise NET_ADMIN
+            // into the ambient set here, once, so the forked iptables inherits it.
+            if let Err(e) = raise_ambient_net_admin() {
+                warn!("could not raise ambient CAP_NET_ADMIN: {e} (iptables may be denied)");
+            }
+            if let Err(e) = enable_ip_forward() {
+                warn!("could not enable net.ipv4.ip_forward: {e} (guest outbound may fail)");
+            }
+            if let Err(e) = ensure_masquerade() {
+                warn!(
+                    "could not install MASQUERADE for {GUEST_SUPERNET}: {e} \
+                     (guest Internet access may fail; ring-server needs CAP_NET_ADMIN)"
+                );
+            } else {
+                info!("outbound NAT ready for guest subnet {GUEST_SUPERNET}");
+            }
+            match ensure_guest_isolation() {
+                Ok(()) => {
+                    info!("guest network isolation ready for {GUEST_IFACES}");
+                    Ok(())
+                }
+                Err(e) => Err(format!(
+                    "could not isolate the guest network: {e} (ring-server needs CAP_NET_ADMIN)"
+                )),
+            }
+        })
+        .clone()
+}
+
+/// Make sure guests with a network are isolated before one boots: refused
+/// with [`RuntimeError::GuestIsolationUnavailable`] when the rules could not
+/// be installed, unless `allow_unisolated` (the runtime's
+/// `allow_unisolated_guests`) accepts running them without, as on a
+/// development host where Ring runs without `CAP_NET_ADMIN`.
+pub(crate) fn require_isolation(
+    allow_unisolated: bool,
+) -> Result<(), crate::hypervisor::error::RuntimeError> {
+    decide_isolation(ensure_outbound_nat(), allow_unisolated)
+}
+
+fn decide_isolation(
+    isolated: Result<(), String>,
+    allow_unisolated: bool,
+) -> Result<(), crate::hypervisor::error::RuntimeError> {
+    match isolated {
+        Ok(()) => Ok(()),
+        Err(e) if allow_unisolated => {
+            warn!("{e}; starting the guest anyway (allow_unisolated_guests = true)");
+            Ok(())
         }
-        if let Err(e) = enable_ip_forward() {
-            warn!("could not enable net.ipv4.ip_forward: {e} (guest outbound may fail)");
-        }
-        if let Err(e) = ensure_masquerade() {
-            warn!(
-                "could not install MASQUERADE for {GUEST_SUPERNET}: {e} \
-                 (guest Internet access may fail; ring-server needs CAP_NET_ADMIN)"
-            );
-        } else {
-            info!("outbound NAT ready for guest subnet {GUEST_SUPERNET}");
-        }
-        if let Err(e) = ensure_guest_isolation() {
-            warn!(
-                "could not isolate the guest network: {e} \
-                 (guests may reach each other and the host's private networks)"
-            );
-        } else {
-            info!("guest network isolation ready for {GUEST_IFACES}");
-        }
-    });
+        Err(e) => Err(crate::hypervisor::error::RuntimeError::GuestIsolationUnavailable(e)),
+    }
 }
 
 /// Install the chains that isolate guests, and jump to them from the top of
@@ -187,13 +221,13 @@ fn ensure_jump(from: &str, chain: &str) -> Result<(), String> {
 /// tap, so it cannot pose as another guest. The guest supernet is routed per
 /// /30, one tap each, so strict reverse-path filtering does exactly that.
 /// Call it once the tap exists and before the guest boots.
-pub(crate) fn guard_tap_source(tap_name: &str) {
+pub(crate) fn guard_tap_source(tap_name: &str) -> Result<(), String> {
     let path = format!("/proc/sys/net/ipv4/conf/{tap_name}/rp_filter");
-    if let Err(e) = std::fs::write(&path, "1") {
-        warn!(
+    std::fs::write(&path, "1").map_err(|e| {
+        format!(
             "could not enable reverse-path filtering on {tap_name}: {e} (the guest may spoof its source address)"
-        );
-    }
+        )
+    })
 }
 
 /// Raise CAP_NET_ADMIN into the ambient set so child processes (iptables)
@@ -510,5 +544,16 @@ mod tests {
     fn guest_supernet_is_the_documented_range() {
         // The /16 the per-instance /30s are carved from; the NAT rules scope to it.
         assert_eq!(GUEST_SUPERNET, "10.42.0.0/16");
+    }
+
+    #[test]
+    fn a_guest_network_without_isolation_is_refused_unless_allowed() {
+        use crate::hypervisor::error::RuntimeError;
+        assert!(decide_isolation(Ok(()), false).is_ok());
+        assert!(matches!(
+            decide_isolation(Err("no CAP_NET_ADMIN".into()), false),
+            Err(RuntimeError::GuestIsolationUnavailable(_))
+        ));
+        assert!(decide_isolation(Err("no CAP_NET_ADMIN".into()), true).is_ok());
     }
 }

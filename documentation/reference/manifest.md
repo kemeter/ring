@@ -574,7 +574,7 @@ deployments:
 - Ring never copies or deletes the disk. Removing an instance or the deployment leaves it in place; deleting it is up to you.
 - One VM uses a disk at a time. `replicas` must be `1` and `autoscale` is refused. Another VM deployment on the same disk is refused, whether it would boot on it or copy it, since a copy taken while a VM writes the disk is inconsistent; the disk is recognised through any path, hard link or device name. A redeploy replaces the running VM instead of rolling, also when it turns `persistent_disk` off (the old VM stops before the new one boots, a brief downtime, with a `force_replace` event naming the reason). An instance that would start while another still holds the disk waits for it (`disk_in_use`), without using up its restart attempts.
 - `image` can be a regular file or a block device (a zvol, an LVM volume), outside Ring's `socket_dir`. On Firecracker it must be an ext4 image: a squashfs is read-only and is refused.
-- The VM can write the disk, so a namespace below the `privileged` [security level](/documentation/concepts/namespace-security-levels) only accepts a disk whose real path lies under `[server.admission] allowed_host_paths`.
+- Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), the disk's real path must lie under `[server.admission] allowed_image_paths`, as for any VM image.
 - The environment is rewritten at every boot, so a variable removed from the manifest is removed from the guest too.
 - `environment` and volumes still work: cloud-init runs at each boot from its own disk.
 

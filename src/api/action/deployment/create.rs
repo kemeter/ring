@@ -1163,6 +1163,15 @@ impl Validate for Volume {
                 "destination",
                 ValidationError::new("destination cannot be empty"),
             );
+        } else if !crate::models::volume::is_valid_destination(&self.destination) {
+            let error = ValidationError {
+                code: Cow::from("invalid_destination"),
+                message: Some(Cow::from(
+                    "must be an absolute path in the instance, without control characters",
+                )),
+                params: HashMap::new(),
+            };
+            errors.add("destination", error);
         }
 
         match self.r#type {
@@ -1227,6 +1236,16 @@ impl Validate for Volume {
                 }
                 Some(source) if source.is_empty() => {
                     errors.add("source", ValidationError::new("source cannot be empty"));
+                }
+                Some(source) if !crate::models::volume::is_volume_name(source) => {
+                    let error = ValidationError {
+                        code: Cow::from("invalid_volume_name"),
+                        message: Some(Cow::from(
+                            "must be a volume name: 2 to 253 lowercase letters, digits, '_', '.' or '-', starting and ending with a letter or digit",
+                        )),
+                        params: HashMap::new(),
+                    };
+                    errors.add("source", error);
                 }
                 _ => {}
             },
@@ -1508,6 +1527,7 @@ pub(crate) async fn create(
         &deployment,
         level,
         &configuration.server.admission.allowed_host_paths,
+        &configuration.server.admission.allowed_image_paths,
     );
     if !breaches.is_empty() {
         let mut violations = ViolationList::new();
@@ -1940,7 +1960,7 @@ mod tests {
     #[tokio::test]
     async fn create_cloud_hypervisor_accepts_command_health_check() {
         // command health checks now route through `ring-agent` over vsock.
-        let app = new_test_app().await;
+        let app = app_privileged_in(&["ring"]).await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
@@ -1969,7 +1989,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_cloud_hypervisor_accepts_environment() {
-        let app = new_test_app().await;
+        let app = app_privileged_in(&["ring"]).await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
@@ -2146,7 +2166,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_cloud_hypervisor_accepts_tcp_health_check() {
-        let app = new_test_app().await;
+        let app = app_privileged_in(&["ring"]).await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
@@ -4777,7 +4797,13 @@ mod tests {
         runtime: &str,
         volume: serde_json::Value,
     ) -> (StatusCode, Vec<(String, String)>) {
-        let app = new_test_app().await;
+        // A VM image is a host file, refused below `privileged` outside the
+        // allowed host paths: these tests are about volumes, not admission.
+        let app = if matches!(runtime, "cloud-hypervisor" | "firecracker") {
+            app_privileged_in(&["ring"]).await
+        } else {
+            new_test_app().await
+        };
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
@@ -6031,8 +6057,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_rejects_a_persistent_disk_outside_the_allowed_host_paths_of_a_baseline_namespace()
-     {
+    async fn create_rejects_a_vm_image_outside_the_allowed_host_paths_of_a_baseline_namespace() {
         let app = new_test_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
@@ -6040,7 +6065,7 @@ mod tests {
             persistent_disk_response(&server, &token, persistent_vm("vm", "/etc/shadow")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            codes.contains(&"deployment.config.persistent_disk.forbidden".to_string()),
+            codes.contains(&"deployment.image.forbidden".to_string()),
             "{codes:?}"
         );
     }
@@ -6103,7 +6128,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_accepts_cloud_init_access_on_a_vm_and_returns_it() {
-        let app = new_test_app().await;
+        let app = app_privileged_in(&["ring"]).await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
         let cloud_init = json!({
@@ -6192,6 +6217,50 @@ mod tests {
             let (status, codes) = create_codes(vm_with_cloud_init(cloud_init.clone())).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{cloud_init}");
             assert!(codes.contains(&code.to_string()), "{cloud_init}: {codes:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_named_volume_whose_name_climbs_out_of_its_directory() {
+        for source in ["../../../etc", "a/b", "..", "UPPER"] {
+            let (status, codes) = create_codes(json!({
+                "runtime": "cloud-hypervisor",
+                "name": "vm",
+                "namespace": "ring",
+                "image": "/tmp/vm.raw",
+                "volumes": [{
+                    "type": "volume", "source": source, "destination": "/data",
+                    "driver": "local", "permission": "rw"
+                }]
+            }))
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{source}");
+            assert!(
+                codes.iter().any(|c| c.contains("invalid_volume_name")),
+                "{source}: {codes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_relative_or_control_character_destination() {
+        for destination in ["data", "/data\nruncmd: [reboot]", "/da\u{0}ta"] {
+            let (status, codes) = create_codes(json!({
+                "runtime": "docker",
+                "name": "app",
+                "namespace": "ring",
+                "image": "nginx:1.25",
+                "volumes": [{
+                    "type": "volume", "source": "data", "destination": destination,
+                    "driver": "local", "permission": "rw"
+                }]
+            }))
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{destination:?}");
+            assert!(
+                codes.iter().any(|c| c.contains("invalid_destination")),
+                "{destination:?}: {codes:?}"
+            );
         }
     }
 }

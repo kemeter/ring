@@ -1742,8 +1742,12 @@ fn admission_blocker(
         .get(&deployment.namespace)
         .copied()
         .unwrap_or(admission.default_level);
-    let breaches =
-        crate::models::security_level::breaches(deployment, level, &admission.allowed_host_paths);
+    let breaches = crate::models::security_level::breaches(
+        deployment,
+        level,
+        &admission.allowed_host_paths,
+        &admission.allowed_image_paths,
+    );
     if breaches.is_empty() {
         return None;
     }
@@ -2021,11 +2025,21 @@ pub(crate) async fn schedule(
 
             // The message contains only the resource name (e.g. "Secret 'X'
             // not found"), never plaintext values.
-            let resolved_mounts = match crate::models::volume::resolve_volumes(
-                &deployment.volumes,
-                &configs,
-                &volume_secrets,
-            ) {
+            // The namespace names a host directory of named volumes: one
+            // stored before namespace names were checked could climb out of it.
+            let volumes_resolved = if crate::models::volume::is_path_component(&deployment.namespace) {
+                crate::models::volume::resolve_volumes(
+                    &deployment.volumes,
+                    &configs,
+                    &volume_secrets,
+                )
+            } else {
+                Err(format!(
+                    "namespace '{}' is not a valid path component",
+                    deployment.namespace
+                ))
+            };
+            let resolved_mounts = match volumes_resolved {
                 Ok(mounts) => mounts,
                 Err(e) => {
                     start_blocker.get_or_insert(reconcile::StartBlocker::Unresolved {
@@ -2280,6 +2294,7 @@ mod tests {
         let at = |default_level| crate::config::server::AdmissionConfig {
             default_level,
             allowed_host_paths: vec![],
+            allowed_image_paths: vec![],
         };
 
         let pinned = HashMap::from([(namespace.clone(), SecurityLevel::Privileged)]);

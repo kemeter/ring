@@ -99,6 +99,7 @@ What deployments may ask of the host. See [Namespace security levels](/documenta
 |---|---|---|---|---|
 | `default` | string | no | `"baseline"` | The level of a namespace that has none of its own: `"privileged"`, `"baseline"` or `"restricted"`. Any other value stops the server at startup |
 | `allowed_host_paths` | list of strings | no | `[]` | Host directories that a `bind` volume may mount, with everything below them, at every level. Each must be absolute, without `.` or `..`, and not `/`, or the server stops at startup |
+| `allowed_image_paths` | list of paths | `[]` | Host directories a VM's `image` may come from below the `privileged` level (real path, links resolved). Separate from `allowed_host_paths`, so an image directory is never bindable |
 
 ### `[server.dashboard]`
 
@@ -256,6 +257,7 @@ Both are required: a deployment requesting host auth on a runtime that did not a
 | `max_console_log_bytes` | int | `10485760` (10 MiB) | Size at which a per-VM console log is rotated. `0` disables rotation |
 | `max_console_log_backups` | int | `3` | How many rotated backups (`<id>.console.log.1`, `.2`, …) to keep |
 | `cidata_format` | string | `"vfat"` | Filesystem of the cloud-init seed attached to each VM. `"vfat"` is what stock cloud-init reads; `"ext4"` is for guest kernels without vfat, and needs `mke2fs` |
+| `allow_unisolated_guests` | bool | `false` | Start a VM with a network even when Ring cannot isolate it from the other guests and the host (no `CAP_NET_ADMIN`). For development hosts only |
 
 ### `[server.runtime.firecracker]`
 
@@ -271,6 +273,7 @@ Both are required: a deployment requesting host auth on a runtime that did not a
 | `init_path` | string | `$RING_CONFIG_DIR/firecracker/ring-init` | Path to the `ring-init` binary, booted as the initramfs of a microVM whose image is a squashfs. See [Squashfs images](/documentation/runtimes/firecracker#squashfs-images) |
 | `overlay_size_mib` | int | `1024` | Size of the writable layer each microVM gets over a squashfs image. Sparse: only what the guest writes takes disk space |
 | `cidata_format` | string | `"ext4"` | Filesystem of the cloud-init seed of an ext4 microVM. `"ext4"` suits minimal kernels without vfat; `"vfat"` is what stock cloud-init reads |
+| `allow_unisolated_guests` | bool | `false` | Start a VM with a network even when Ring cannot isolate it from the other guests and the host (no `CAP_NET_ADMIN`). For development hosts only |
 
 ## Examples
 

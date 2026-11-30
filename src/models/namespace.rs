@@ -242,6 +242,75 @@ mod tests {
         assert!(find_by_name(&pool, "legacy").await.unwrap().is_some());
     }
 
+    const VM_IMAGE_MIGRATION: i64 = 20220101000035;
+
+    #[tokio::test]
+    async fn the_upgrade_keeps_namespaces_running_vms_on_the_default_level_running() {
+        let pool = pool_before(VM_IMAGE_MIGRATION).await;
+        for (name, level) in [
+            ("vms", None),
+            ("chosen", Some("restricted")),
+            ("containers", None),
+            ("gone", None),
+            ("finished", None),
+        ] {
+            sqlx::query("INSERT INTO namespace (id, created_at, name, security_level) VALUES (?, '2024-01-01', ?, ?)")
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(name)
+                .bind(level)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let insert = |namespace: &'static str, runtime: &'static str, status: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO deployment (id, created_at, status, namespace, runtime, kind, name, config, volumes) \
+                     VALUES (?, '2024-01-01', ?, ?, ?, 'worker', ?, '{}', '[]')",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(status)
+                .bind(namespace)
+                .bind(runtime)
+                .bind(uuid::Uuid::new_v4().to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        insert("vms", "cloud-hypervisor", "running").await;
+        insert("chosen", "firecracker", "running").await;
+        insert("containers", "docker", "running").await;
+        insert("gone", "cloud-hypervisor", "deleted").await;
+        // Only finished VMs: a completed job, a failed worker.
+        insert("finished", "firecracker", "completed").await;
+        insert("finished", "cloud-hypervisor", "failed").await;
+        // Made before namespaces were stored: no row of its own.
+        insert("legacy", "firecracker", "backing_off").await;
+
+        sqlx::raw_sql(
+            sqlx::migrate!("./migrations")
+                .iter()
+                .find(|m| m.version == VM_IMAGE_MIGRATION)
+                .unwrap()
+                .sql
+                .clone(),
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let levels = security_levels(&pool).await.unwrap();
+        assert_eq!(levels.get("vms"), Some(&SecurityLevel::Privileged));
+        assert_eq!(levels.get("legacy"), Some(&SecurityLevel::Privileged));
+        // A level chosen on purpose is kept.
+        assert_eq!(levels.get("chosen"), Some(&SecurityLevel::Restricted));
+        assert_eq!(levels.get("containers"), None);
+        assert_eq!(levels.get("gone"), None);
+        assert_eq!(levels.get("finished"), None);
+    }
+
     #[tokio::test]
     async fn a_namespace_without_a_level_follows_the_default() {
         let pool = pool_before(i64::MAX).await;

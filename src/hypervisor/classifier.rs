@@ -70,6 +70,8 @@ pub(crate) fn classify_create_error(err: &RuntimeError) -> Disposition {
         RuntimeError::PortAlreadyInUse(_) => Disposition::Retry,
         // Transient: the instance holding the disk is being torn down.
         RuntimeError::DiskInUse(..) => Disposition::Retry,
+        // Needs the operator: grant CAP_NET_ADMIN, or allow unisolated guests.
+        RuntimeError::GuestIsolationUnavailable(_) => Disposition::Terminal(Reason::Error),
         // Transient/unknown: worth a retry.
         RuntimeError::VmStartFailed(_)
         | RuntimeError::StatsFetchFailed(_)
@@ -165,6 +167,14 @@ pub(crate) fn create_error_outcome(
             Reason::Error,
             "port_allocation_failed",
             format!("Port {} is already allocated", port),
+        ),
+        RuntimeError::GuestIsolationUnavailable(detail) => (
+            Reason::Error,
+            "guest_isolation_unavailable",
+            format!(
+                "The VM was not started: its network could not be isolated from the other guests and the host ({}). Give ring-server CAP_NET_ADMIN, or set allow_unisolated_guests = true for this runtime on a development host",
+                detail
+            ),
         ),
         RuntimeError::DiskInUse(disk, instance) => (
             Reason::FileSystem,

@@ -61,6 +61,11 @@ pub(crate) struct AdmissionConfig {
     /// storage the platform manages itself. Empty unless set.
     #[serde(default)]
     pub(crate) allowed_host_paths: Vec<crate::models::security_level::HostPathPrefix>,
+    /// Host directories a VM's image may come from below the `privileged`
+    /// level. Kept apart from `allowed_host_paths`, so allowing an image
+    /// directory never lets a container bind it. Empty unless set.
+    #[serde(default)]
+    pub(crate) allowed_image_paths: Vec<crate::models::security_level::HostPathPrefix>,
 }
 
 /// `[server.restart]`: how the scheduler restarts failed workloads. See
@@ -429,6 +434,10 @@ pub(crate) struct CloudHypervisorConfig {
     /// Filesystem of the cloud-init seed: `vfat` (default), which stock
     /// cloud-init reads, or `ext4` for guest kernels without vfat.
     pub(crate) cidata_format: Option<crate::hypervisor::cloud_init::CidataFormat>,
+    /// Start a VM with a network even when its isolation from the other
+    /// guests and the host could not be set up (Ring without CAP_NET_ADMIN).
+    /// Off by default; for development hosts only.
+    pub(crate) allow_unisolated_guests: Option<bool>,
 }
 
 /// User-facing configuration for the Firecracker runtime. Parsed from the
@@ -467,6 +476,10 @@ pub(crate) struct FirecrackerConfig {
     /// which minimal kernels without vfat can mount, or `vfat`, the one stock
     /// cloud-init reads.
     pub(crate) cidata_format: Option<crate::hypervisor::cloud_init::CidataFormat>,
+    /// Start a microVM even when its isolation from the other guests and the
+    /// host could not be set up (Ring without CAP_NET_ADMIN). Off by default;
+    /// for development hosts only.
+    pub(crate) allow_unisolated_guests: Option<bool>,
 }
 
 /// User-facing configuration for the embedded web dashboard. Off by default

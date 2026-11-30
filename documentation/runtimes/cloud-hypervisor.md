@@ -143,6 +143,23 @@ What Ring does:
 
 A stock cloud image has no password: cloud-init creates its users at first boot. Give the guest a hostname, SSH keys for its default user, extra users and a cloud-config of your own with `config.cloud_init`, and publish port 22 to reach it. See [`cloud_init`](/documentation/reference/manifest#cloud_init-log-in-to-a-vm).
 
+## Where images may live
+
+A VM boots on a file of the host. Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), its real path must lie under `[server.admission] allowed_image_paths`, the directories the platform keeps images in; otherwise a deployment could boot a copy of another namespace's disk. The list is separate from `allowed_host_paths`, so an image directory never becomes one a container may bind and write to.
+
+```toml
+[server.admission]
+allowed_image_paths = ["/var/lib/ring/images"]
+```
+
+## Network isolation
+
+A VM with a network (Firecracker always, Cloud Hypervisor when it publishes ports) is isolated from the other guests, from the host and from its private networks, and cannot spoof its source address. Ring sets this up with iptables and needs `CAP_NET_ADMIN` for it. When it cannot, the VM is not started (`guest_isolation_unavailable`): a guest that reaches its neighbours is not a safe default. On a development host where Ring runs without the capability, accept running guests without isolation:
+
+```toml
+allow_unisolated_guests = true   # under this runtime's [server.runtime.*] table
+```
+
 ## Persistent disk
 
 Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it.
@@ -160,7 +177,7 @@ One VM uses the disk at a time, so the deployment keeps one replica and is recre
 `environment:` entries are delivered via cloud-init's NoCloud datasource. Ring builds a small disk image with the env vars and attaches it as a second drive: a FAT filesystem labelled `CIDATA`, the format stock cloud-init reads. For a guest kernel without vfat, set `cidata_format = "ext4"` under `[server.runtime.cloud_hypervisor]`; stock cloud-init ignores an ext4 seed, so the guest then needs its own way to read it. At boot, cloud-init writes:
 
 - `/etc/ring/env`: `KEY=value` lines, mode 0600
-- `/etc/profile.d/ring-env.sh`: `export` lines for interactive shells
+- `/etc/profile.d/ring-env.sh`: loads `/etc/ring/env` into interactive shells that may read it (root and sudo). It holds no value itself, so a guest user without root does not see the environment, secrets included
 - `/etc/systemd/system/service.d/ring-env.conf`: drop-in with `EnvironmentFile=-/etc/ring/env`
 
 **Requires** a guest image with cloud-init (every standard cloud image ships it). Custom images from scratch (e.g. Buildroot) won't pick the variables up unless you add cloud-init or read `/etc/ring/env` yourself.

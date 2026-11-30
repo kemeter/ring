@@ -38,6 +38,24 @@ pub(crate) fn disk_id(path: &Path) -> std::io::Result<DiskId> {
     })
 }
 
+/// Refuse an image a VM cannot boot on before anything reads it: only a
+/// regular file or a block device. A FIFO, a socket or a character device
+/// would block the copy (and the scheduler pass with it) or feed it endless
+/// data.
+pub(crate) fn check_bootable(image: &Path) -> Result<(), RuntimeError> {
+    let file_type = std::fs::metadata(image)
+        .map_err(|e| RuntimeError::ImageNotFound(format!("{}: {e}", image.display())))?
+        .file_type();
+    if file_type.is_file() || file_type.is_block_device() {
+        Ok(())
+    } else {
+        Err(RuntimeError::ImageNotFound(format!(
+            "{}: a VM image must be a regular file or a block device",
+            image.display()
+        )))
+    }
+}
+
 /// Link `instance_disk` (the instance's disk path in the socket directory,
 /// ending in `extension`, such as `.raw`) to `disk`, the deployment's image.
 ///
@@ -268,5 +286,25 @@ mod tests {
             attach(&s.0, &s.link("a"), ".raw"),
             Err(RuntimeError::ImageNotFound(_))
         ));
+    }
+
+    #[test]
+    fn a_fifo_is_not_a_bootable_image() {
+        let s = Scratch::new();
+        let fifo = s.0.join("image.fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|st| st.success()) {
+            eprintln!("skipping: mkfifo unavailable");
+            return;
+        }
+        assert!(matches!(
+            check_bootable(&fifo),
+            Err(RuntimeError::ImageNotFound(_))
+        ));
+        assert!(matches!(
+            check_bootable(&s.0),
+            Err(RuntimeError::ImageNotFound(_))
+        ));
+        assert!(check_bootable(&s.disk("vm.raw")).is_ok());
     }
 }

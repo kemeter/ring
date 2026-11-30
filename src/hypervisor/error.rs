@@ -42,6 +42,11 @@ pub enum RuntimeError {
     /// one disk would corrupt it, so the start waits for the next pass.
     #[error("disk {0} is in use by instance {1}")]
     DiskInUse(String, String),
+    /// Permanent until the operator acts: the guest network could not be
+    /// isolated (Ring lacks CAP_NET_ADMIN), and the runtime does not allow
+    /// guests without isolation.
+    #[error("guest network isolation unavailable: {0}")]
+    GuestIsolationUnavailable(String),
     /// Permanent (best-effort): the host doesn't have enough free memory to
     /// honour the deployment's requested/limited memory at boot time. Retrying
     /// on the next scheduler tick won't help — the memory isn't coming back on
