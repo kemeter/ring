@@ -252,6 +252,7 @@ mod tests {
             ("chosen", Some("restricted")),
             ("containers", None),
             ("gone", None),
+            ("finished", None),
         ] {
             sqlx::query("INSERT INTO namespace (id, created_at, name, security_level) VALUES (?, '2024-01-01', ?, ?)")
                 .bind(uuid::Uuid::new_v4().to_string())
@@ -282,6 +283,9 @@ mod tests {
         insert("chosen", "firecracker", "running").await;
         insert("containers", "docker", "running").await;
         insert("gone", "cloud-hypervisor", "deleted").await;
+        // Only finished VMs: a completed job, a failed worker.
+        insert("finished", "firecracker", "completed").await;
+        insert("finished", "cloud-hypervisor", "failed").await;
         // Made before namespaces were stored: no row of its own.
         insert("legacy", "firecracker", "backing_off").await;
 
@@ -304,6 +308,7 @@ mod tests {
         assert_eq!(levels.get("chosen"), Some(&SecurityLevel::Restricted));
         assert_eq!(levels.get("containers"), None);
         assert_eq!(levels.get("gone"), None);
+        assert_eq!(levels.get("finished"), None);
     }
 
     #[tokio::test]

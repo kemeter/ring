@@ -5,7 +5,7 @@ A deployment can ask for more than its own container: a privileged container, th
 | Level | What it refuses |
 |---|---|
 | `privileged` | Nothing. |
-| `baseline` | `config.user.privileged: true`, `network.mode: host`, `bind` volumes, and a VM (`cloud-hypervisor`, `firecracker`) whose `image` lies outside the allowed host paths. |
+| `baseline` | `config.user.privileged: true`, `network.mode: host`, `bind` volumes, and a VM (`cloud-hypervisor`, `firecracker`) whose `image` lies outside the allowed image paths. |
 | `restricted` | What `baseline` refuses, and a container running as root: `config.user.id` must be set to a user other than `0`. |
 
 `baseline` is the default. Named volumes, configs, secrets and published `ports` are allowed at every level. A named volume is only mounted from the namespace it belongs to, whatever the level (see [volumes](/documentation/reference/manifest#volumes)).
@@ -39,7 +39,14 @@ A platform that mounts storage it manages into its tenants, such as a shared fil
 allowed_host_paths = ["/mnt/zerofs"]
 ```
 
-A `bind` volume whose source is one of these directories, or lies below one, is then allowed at every level, and so is a VM whose `image` has its real path (links resolved) there. A VM boots on a copy of that file, or on the file itself with `config.persistent_disk`, so below `privileged` its image must come from a directory the platform controls: otherwise a deployment could boot a copy of another namespace's disk. Any other host path is still refused. A source with `..` is always refused, and paths are compared directory by directory, so `/mnt/zerofsx` is not under `/mnt/zerofs`.
+A `bind` volume whose source is one of these directories, or lies below one, is then allowed at every level.
+
+A VM boots on a copy of a host file, or on the file itself with `config.persistent_disk`, so below `privileged` its image must come from a directory the platform controls: otherwise a deployment could boot a copy of another namespace's disk. `[server.admission] allowed_image_paths` lists those directories, and the image's real path (links resolved) must lie below one. It is kept apart from `allowed_host_paths`, so allowing an image directory never lets a container bind it.
+
+```toml
+[server.admission]
+allowed_image_paths = ["/var/lib/ring/images"]
+``` Any other host path is still refused. A source with `..` is always refused, and paths are compared directory by directory, so `/mnt/zerofsx` is not under `/mnt/zerofs`.
 
 Ring compares the path as written and does not follow symbolic links. Allow only directories whose content the platform controls: a symbolic link inside one that points elsewhere on the host would be followed when the container starts.
 

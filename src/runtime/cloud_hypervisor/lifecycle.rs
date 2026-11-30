@@ -47,6 +47,8 @@ pub(crate) struct CloudHypervisorRuntimeConfig {
     pub max_console_log_backups: u32,
     /// Filesystem of the cloud-init seed attached to each VM.
     pub cidata_format: crate::hypervisor::cloud_init::CidataFormat,
+    /// Start a VM with a network even without guest isolation.
+    pub allow_unisolated_guests: bool,
 }
 
 impl Default for CloudHypervisorRuntimeConfig {
@@ -60,6 +62,7 @@ impl Default for CloudHypervisorRuntimeConfig {
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
             cidata_format: Default::default(),
+            allow_unisolated_guests: false,
         }
     }
 }
@@ -97,6 +100,9 @@ impl CloudHypervisorRuntimeConfig {
                 .max_console_log_backups
                 .unwrap_or(defaults.max_console_log_backups),
             cidata_format: user.cidata_format.unwrap_or(defaults.cidata_format),
+            allow_unisolated_guests: user
+                .allow_unisolated_guests
+                .unwrap_or(defaults.allow_unisolated_guests),
         }
     }
 }
@@ -109,6 +115,11 @@ fn split_instance_file(name: &str) -> Option<(&str, &str)> {
     let dot = name.find('.')?;
     (dot > 0).then(|| name.split_at(dot))
 }
+
+/// Disks are always raw images, said explicitly: left to autodetection, Cloud
+/// Hypervisor would open a QCOW2 image, and the backing file it names,
+/// wherever that lies on the host.
+const RAW_IMAGE: &str = "Raw";
 
 pub struct CloudHypervisorLifecycle {
     config: CloudHypervisorRuntimeConfig,
@@ -468,6 +479,13 @@ impl CloudHypervisorLifecycle {
         // need/have message instead.
         let admission = crate::hypervisor::resources::check_host_memory(deployment)?;
 
+        // A VM with a network is isolated from the other guests and the host's
+        // networks, or not started (see `require_isolation`). Checked before
+        // anything is spawned, so a refusal leaves nothing to clean up.
+        if !deployment.ports.is_empty() {
+            crate::hypervisor::host_nat::require_isolation(self.config.allow_unisolated_guests)?;
+        }
+
         let instance_image = self.instance_image_path(instance_id);
         let persistent = deployment
             .config
@@ -672,7 +690,7 @@ impl CloudHypervisorLifecycle {
         let mut disks = vec![DiskConfig {
             path: Self::path_str(&instance_image)?.to_string(),
             readonly: Some(false),
-            image_type: None,
+            image_type: Some(RAW_IMAGE.to_string()),
         }];
         if crate::hypervisor::cloud_init::seed_needed(
             deployment,
@@ -692,7 +710,7 @@ impl CloudHypervisorLifecycle {
             disks.push(DiskConfig {
                 path: Self::path_str(&iso_path)?.to_string(),
                 readonly: Some(true),
-                image_type: None,
+                image_type: Some(RAW_IMAGE.to_string()),
             });
         }
 
@@ -704,7 +722,7 @@ impl CloudHypervisorLifecycle {
                 // tap: idempotent, scoped to the whole guest supernet, so it is
                 // a no-op after the first VM on this host. Without it a CH guest
                 // resolved nothing, while an equivalent Firecracker guest did.
-                crate::hypervisor::host_nat::ensure_outbound_nat();
+                let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
                 NetConfig {
                     tap: Some(n.tap_name.clone()),
                     ip: Some(n.host_ip.clone()),
@@ -782,8 +800,14 @@ impl CloudHypervisorLifecycle {
 
         // `create_vm` created the tap: guard its source address before the
         // guest can send anything.
-        if let Some(n) = &net_alloc {
-            crate::hypervisor::host_nat::guard_tap_source(&n.tap_name);
+        if let Some(n) = &net_alloc
+            && let Err(e) = crate::hypervisor::host_nat::guard_tap_source(&n.tap_name)
+        {
+            if !self.config.allow_unisolated_guests {
+                self.stop_vm(instance_id).await;
+                return Err(RuntimeError::GuestIsolationUnavailable(e));
+            }
+            warn!("{e}; starting the guest anyway (allow_unisolated_guests = true)");
         }
 
         if let Err(e) = client.boot_vm().await {
@@ -1599,6 +1623,7 @@ mod tests {
             max_console_log_bytes: 10 * 1024 * 1024,
             max_console_log_backups: 3,
             cidata_format: Default::default(),
+            allow_unisolated_guests: false,
         };
         (CloudHypervisorLifecycle::new(cfg), socket_dir)
     }

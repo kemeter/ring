@@ -1163,10 +1163,7 @@ impl Validate for Volume {
                 "destination",
                 ValidationError::new("destination cannot be empty"),
             );
-        } else if !self.destination.starts_with('/')
-            || self.destination.chars().any(char::is_control)
-            || self.destination.len() > 4096
-        {
+        } else if !crate::models::volume::is_valid_destination(&self.destination) {
             let error = ValidationError {
                 code: Cow::from("invalid_destination"),
                 message: Some(Cow::from(
@@ -1530,6 +1527,7 @@ pub(crate) async fn create(
         &deployment,
         level,
         &configuration.server.admission.allowed_host_paths,
+        &configuration.server.admission.allowed_image_paths,
     );
     if !breaches.is_empty() {
         let mut violations = ViolationList::new();

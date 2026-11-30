@@ -67,6 +67,8 @@ pub(crate) struct FirecrackerRuntimeConfig {
     pub overlay_size_mib: u64,
     /// Filesystem of the cloud-init seed of an ext4 microVM.
     pub cidata_format: crate::hypervisor::cloud_init::CidataFormat,
+    /// Start a microVM even without guest isolation.
+    pub allow_unisolated_guests: bool,
 }
 
 impl Default for FirecrackerRuntimeConfig {
@@ -82,6 +84,7 @@ impl Default for FirecrackerRuntimeConfig {
             init_path: format!("{}/firecracker/ring-init", base_dir),
             overlay_size_mib: 1024,
             cidata_format: crate::hypervisor::cloud_init::CidataFormat::Ext4,
+            allow_unisolated_guests: false,
         }
     }
 }
@@ -116,6 +119,9 @@ impl FirecrackerRuntimeConfig {
             init_path: user.init_path.clone().unwrap_or(defaults.init_path),
             overlay_size_mib: user.overlay_size_mib.unwrap_or(defaults.overlay_size_mib),
             cidata_format: user.cidata_format.unwrap_or(defaults.cidata_format),
+            allow_unisolated_guests: user
+                .allow_unisolated_guests
+                .unwrap_or(defaults.allow_unisolated_guests),
         }
     }
 }
@@ -478,6 +484,10 @@ impl FirecrackerLifecycle {
         // Firecracker had no memory gate at all.
         let admission = crate::hypervisor::resources::check_host_memory(deployment)?;
 
+        // Every microVM has a network: it is isolated from the other guests
+        // and the host's networks, or not started (see `require_isolation`).
+        crate::hypervisor::host_nat::require_isolation(self.config.allow_unisolated_guests)?;
+
         // Private to Ring's user: it stages the decrypted config files and the
         // environment handed to the guest.
         crate::runtime::config_files::create_private_dir(std::path::Path::new(
@@ -675,12 +685,21 @@ impl FirecrackerLifecycle {
         let tap = match &net_alloc {
             Some(n) => match TapDevice::create(&n.tap_name, &n.host_ip, n.prefix_len) {
                 Ok(t) => {
-                    crate::hypervisor::host_nat::guard_tap_source(&n.tap_name);
+                    if let Err(e) = crate::hypervisor::host_nat::guard_tap_source(&n.tap_name) {
+                        if !self.config.allow_unisolated_guests {
+                            // `t` drops here, deleting the interface.
+                            self.kill_spawned(&instance_id, pid).await;
+                            let _ = std::fs::remove_file(&socket_path);
+                            let _ = std::fs::remove_file(&rootfs_rw);
+                            return Err(RuntimeError::GuestIsolationUnavailable(e));
+                        }
+                        warn!("{e}; starting the guest anyway (allow_unisolated_guests = true)");
+                    }
                     // The tap lets the guest reach the host; outbound NAT lets it
                     // reach the Internet (git clone, composer, …). Idempotent and
                     // global to the guest supernet, so it's a no-op after the
                     // first VM. The operator never touches iptables.
-                    crate::hypervisor::host_nat::ensure_outbound_nat();
+                    let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
                     Some(t)
                 }
                 Err(e) => {
@@ -712,6 +731,10 @@ impl FirecrackerLifecycle {
             let _ = std::fs::remove_file(&socket_path);
             let _ = std::fs::remove_file(&rootfs_rw);
             let _ = std::fs::remove_file(self.cidata_path(&instance_id));
+            crate::hypervisor::cloud_init::remove_seed_leftovers(
+                Path::new(&self.config.socket_dir),
+                &instance_id,
+            );
             let _ = std::fs::remove_file(self.guest_config_path(&instance_id));
             self.cleanup_ephemeral_volumes(&instance_id);
             return Err(RuntimeError::VmStartFailed(format!(
@@ -743,6 +766,10 @@ impl FirecrackerLifecycle {
                         let _ = std::fs::remove_file(&socket_path);
                         let _ = std::fs::remove_file(&rootfs_rw);
                         let _ = std::fs::remove_file(self.cidata_path(&instance_id));
+                        crate::hypervisor::cloud_init::remove_seed_leftovers(
+                            Path::new(&self.config.socket_dir),
+                            &instance_id,
+                        );
                         let _ = std::fs::remove_file(self.guest_config_path(&instance_id));
                         return Err(e);
                     }
@@ -1226,7 +1253,9 @@ impl FirecrackerLifecycle {
             // and bring it back under our ownership. ensure_outbound_nat is
             // idempotent and global, so re-running it after a restart is a no-op.
             let tap = TapDevice::adopt(&net.tap_name);
-            crate::hypervisor::host_nat::ensure_outbound_nat();
+            // A guest that already runs is not stopped over isolation: only a
+            // new start is refused.
+            let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
 
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
             let mut ok = true;
@@ -2375,6 +2404,7 @@ mod tests {
             init_path: Some("/opt/fc/ring-init".to_string()),
             overlay_size_mib: None,
             cidata_format: None,
+            allow_unisolated_guests: None,
         };
         let cfg = FirecrackerRuntimeConfig::from_user_config(&user);
         assert_eq!(cfg.binary_path, "/opt/fc/firecracker");

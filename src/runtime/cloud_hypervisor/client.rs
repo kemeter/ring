@@ -145,12 +145,18 @@ impl std::fmt::Display for ClientError {
     }
 }
 
-/// How long a call to the Cloud Hypervisor API may take. Short in tests, so
-/// the timeout test does not wait half a minute.
+/// How long a call to the Cloud Hypervisor API may take: a query of the VM's
+/// state is quick, an action on it (create, boot, shutdown, delete) may take
+/// longer on a loaded host, within the scheduler's apply budget. Short in
+/// tests, so the timeout test does not wait.
 #[cfg(not(test))]
-const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(test))]
+const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 #[cfg(test)]
-const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const ACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl CloudHypervisorClient {
     pub fn new(socket_path: &str) -> Self {
@@ -169,13 +175,18 @@ impl CloudHypervisorClient {
         endpoint: &str,
         body: Option<String>,
     ) -> Result<String, ClientError> {
-        tokio::time::timeout(API_TIMEOUT, self.send(method, endpoint, body))
+        let limit = if method == Method::GET {
+            QUERY_TIMEOUT
+        } else {
+            ACTION_TIMEOUT
+        };
+        tokio::time::timeout(limit, self.send(method, endpoint, body))
             .await
             .map_err(|_| {
                 ClientError::Http(format!(
                     "no answer from {} within {}s",
                     self.socket_path,
-                    API_TIMEOUT.as_secs()
+                    limit.as_secs()
                 ))
             })?
     }

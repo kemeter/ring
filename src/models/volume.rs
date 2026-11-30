@@ -125,12 +125,29 @@ pub async fn create_live_config(
 
 /// Whether `name` is a valid named-volume name: the shape `POST /volumes`
 /// accepts, a single path component that cannot climb out of its directory.
+/// Required of new deployments.
 pub(crate) fn is_volume_name(name: &str) -> bool {
     use crate::api::action::volume::validation::{
         VOLUME_NAME_MAX, VOLUME_NAME_MIN, VOLUME_NAME_PATTERN,
     };
     (VOLUME_NAME_MIN..=VOLUME_NAME_MAX).contains(&(name.len() as u64))
         && VOLUME_NAME_PATTERN.is_match(name)
+}
+
+/// Whether `part` is safe as one component of a host path: not empty, not `.`
+/// or `..`, and without `/` or NUL. What a stored deployment's volume name or
+/// namespace must be, whatever stricter rule the API applies to new ones, so
+/// a deployment made before those rules still starts.
+pub(crate) fn is_path_component(part: &str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\0'])
+}
+
+/// Whether `destination` is an absolute path in the instance without control
+/// characters, so it reads as one path wherever Ring writes it.
+pub(crate) fn is_valid_destination(destination: &str) -> bool {
+    destination.starts_with('/')
+        && !destination.chars().any(char::is_control)
+        && destination.len() <= 4096
 }
 
 pub fn resolve_volumes(
@@ -144,6 +161,13 @@ pub fn resolve_volumes(
     let mut resolved = Vec::new();
 
     for (index, volume) in volumes.into_iter().enumerate() {
+        // The API checks it for new deployments; a stored one may predate that.
+        if !is_valid_destination(&volume.destination) {
+            return Err(format!(
+                "volume {} has an invalid destination: it must be an absolute path without control characters",
+                index
+            ));
+        }
         let mount = match volume.r#type.as_str() {
             "bind" => {
                 let source = volume.source.ok_or("Bind volume requires a source")?;
@@ -159,7 +183,7 @@ pub fn resolve_volumes(
                 // or image under the namespace's volume directory): one with a
                 // `/` or `..` would reach outside it. The API refuses those;
                 // this also covers deployments stored before it did.
-                if !is_volume_name(&name) {
+                if !is_path_component(&name) {
                     return Err(format!(
                         "named volume '{}' is not a valid volume name",
                         name
@@ -547,11 +571,42 @@ mod tests {
             let result = resolve_volumes(&volumes, &HashMap::new(), &HashMap::new());
             assert!(result.is_err(), "{name}: {result:?}");
         }
-        let ok = serde_json::json!([{
-            "type": "volume", "source": "data", "destination": "/data",
-            "driver": "local", "permission": "rw"
-        }])
-        .to_string();
-        assert!(resolve_volumes(&ok, &HashMap::new(), &HashMap::new()).is_ok());
+        // A name valid before the API's stricter rule still resolves.
+        for name in ["data", "x", "MixedCase"] {
+            let ok = serde_json::json!([{
+                "type": "volume", "source": name, "destination": "/data",
+                "driver": "local", "permission": "rw"
+            }])
+            .to_string();
+            assert!(
+                resolve_volumes(&ok, &HashMap::new(), &HashMap::new()).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_relative_or_control_character_destination_is_refused_at_resolution() {
+        for destination in ["data", "/data\nx", ""] {
+            let volumes = serde_json::json!([{
+                "type": "volume", "source": "data", "destination": destination,
+                "driver": "local", "permission": "rw"
+            }])
+            .to_string();
+            assert!(
+                resolve_volumes(&volumes, &HashMap::new(), &HashMap::new()).is_err(),
+                "{destination:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_components_cannot_climb_out() {
+        for bad in ["", ".", "..", "a/b", "/abs", "nul\0"] {
+            assert!(!is_path_component(bad), "{bad:?}");
+        }
+        for good in ["x", "tenant-a", "My.Volume"] {
+            assert!(is_path_component(good), "{good}");
+        }
     }
 }

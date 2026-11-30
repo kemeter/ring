@@ -75,11 +75,19 @@ A stock cloud image has no password: cloud-init creates its users at first boot.
 
 ## Where images may live
 
-A VM boots on a file of the host. Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), its real path must lie under `[server.admission] allowed_host_paths`, the directories the platform keeps images in; otherwise a deployment could boot a copy of another namespace's disk.
+A VM boots on a file of the host. Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), its real path must lie under `[server.admission] allowed_image_paths`, the directories the platform keeps images in; otherwise a deployment could boot a copy of another namespace's disk. The list is separate from `allowed_host_paths`, so an image directory never becomes one a container may bind and write to.
 
 ```toml
 [server.admission]
-allowed_host_paths = ["/var/lib/ring/images"]
+allowed_image_paths = ["/var/lib/ring/images"]
+```
+
+## Network isolation
+
+A VM with a network (Firecracker always, Cloud Hypervisor when it publishes ports) is isolated from the other guests, from the host and from its private networks, and cannot spoof its source address. Ring sets this up with iptables and needs `CAP_NET_ADMIN` for it. When it cannot, the VM is not started (`guest_isolation_unavailable`): a guest that reaches its neighbours is not a safe default. On a development host where Ring runs without the capability, accept running guests without isolation:
+
+```toml
+allow_unisolated_guests = true   # under this runtime's [server.runtime.*] table
 ```
 
 ## Persistent disk
@@ -122,7 +130,7 @@ What the image and kernel need:
 
 - The kernel must support squashfs (with the image's compression), overlayfs, ext4 and devtmpfs. The CI kernel above does; erofs, for instance, is not in it.
 - The image needs nothing from Ring: no cloud-init and no init script. Ring passes the devices on the kernel command line (`ring.lower=/dev/vda ring.upper=/dev/vdb`), so the squashfs is `/dev/vda`, the layer `/dev/vdb`, and volumes start at `/dev/vdc`.
-- ring-init also applies the deployment's `environment` and `volumes`, which cloud-init does for an ext4 image. They reach it on a small read-only disk named by `ring.config=` (not on the kernel command line, which any user of the guest can read). The environment is written where cloud-init writes it — `/etc/ring/env`, applied to every systemd service through a drop-in, and `/etc/profile.d/ring-env.sh` for shells — and the volumes are mounted before the image's init starts.
+- ring-init also applies the deployment's `environment` and `volumes`, which cloud-init does for an ext4 image. They reach it on a small read-only disk named by `ring.config=` (not on the kernel command line, which any user of the guest can read). The environment is written where cloud-init writes it: `/etc/ring/env` (mode 0600), applied to every systemd service through a drop-in, and `/etc/profile.d/ring-env.sh`, which loads that file into shells that may read it and holds no value itself. The volumes are mounted before the image's init starts.
 - What a guest writes lives in its layer only, and is gone when the instance is replaced, as with an ext4 copy. Use a named volume for data that must survive.
 
 `ring doctor` warns when ring-init is missing or not executable, and when the configured kernel lacks squashfs, overlayfs or devtmpfs. These are warnings rather than failures, since a host running ext4 images needs none of it.

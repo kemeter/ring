@@ -235,11 +235,6 @@ pub(crate) fn remove_seed_leftovers(output_dir: &Path, instance_id: &str) {
     let _ = std::fs::remove_file(output_dir.join(format!("{instance_id}.mke2fs.conf")));
 }
 
-/// The suffixes of the seed files [`remove_seed_leftovers`] removes, for the
-/// sweeps that find an instance's files by name.
-pub(crate) const SEED_LEFTOVER_SUFFIXES: [&str; 3] =
-    [SEED_BUILDING_SUFFIX, ".cidata", ".mke2fs.conf"];
-
 /// Size of a cidata image holding `payload` bytes of files: at least 1 MiB,
 /// and twice the payload plus 512 KiB of room for the filesystem itself.
 fn cidata_image_bytes(payload: usize) -> u64 {
@@ -1228,17 +1223,6 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["other.cidata.iso.building"]);
-        for suffix in SEED_LEFTOVER_SUFFIXES {
-            assert!(
-                [
-                    "ch-cut.cidata.iso.building",
-                    "ch-cut.cidata",
-                    "ch-cut.mke2fs.conf"
-                ]
-                .contains(&format!("ch-cut{suffix}").as_str()),
-                "{suffix}"
-            );
-        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

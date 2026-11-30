@@ -1,5 +1,5 @@
 -- A VM boots on a host file, now refused below `privileged` outside
--- `[server.admission] allowed_host_paths`. Namespaces already running a VM and
+-- `[server.admission] allowed_image_paths`. Namespaces already running a VM and
 -- following the server default (no level of their own) are pinned to
 -- `privileged`, so the upgrade does not stop them, for the operator to review.
 -- A namespace whose level was set on purpose keeps it. Deployments made before
@@ -8,7 +8,7 @@
 CREATE TEMP TABLE running_vms AS
 SELECT DISTINCT namespace AS name
 FROM deployment
-WHERE status <> 'deleted'
+WHERE status NOT IN ('deleted', 'completed', 'failed')
   AND runtime IN ('cloud-hypervisor', 'firecracker');
 
 INSERT OR IGNORE INTO namespace (id, created_at, updated_at, name)
