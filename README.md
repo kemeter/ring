@@ -51,6 +51,10 @@ cd dashboard && bunx playwright install chromium && bun run test:e2e
 - [Concepts](documentation/concepts/architecture.md) — architecture, reconciliation, runtimes
 - [Reference](documentation/reference/manifest.md) — manifest schema, CLI commands, HTTP API, config
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, follow [SECURITY.md](SECURITY.md).
+
 ## License
 
 See [LICENSE](LICENSE).
