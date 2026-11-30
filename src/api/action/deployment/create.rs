@@ -931,8 +931,56 @@ fn validate_cross_field_constraints(input: &DeploymentInput, errors: &mut Violat
     }
 }
 
+/// `config.environment_units`: VM runtimes only, and service unit names, which
+/// become directories of the guest.
+fn validate_environment_units(input: &DeploymentInput, errors: &mut ViolationList) {
+    use crate::models::deployments::{MAX_ENVIRONMENT_UNITS, is_service_unit};
+    let Some(units) = input
+        .config
+        .as_ref()
+        .map(|c| &c.environment_units)
+        .filter(|units| !units.is_empty())
+    else {
+        return;
+    };
+    if !matches!(input.runtime.as_str(), "cloud-hypervisor" | "firecracker") {
+        errors.push(Violation::new(
+            "config.environment_units",
+            format!(
+                "environment_units is not supported on the {} runtime (supported: cloud-hypervisor, firecracker)",
+                input.runtime
+            ),
+            "deployment.config.environment_units.runtime_unsupported",
+        ));
+        return;
+    }
+    if units.len() > MAX_ENVIRONMENT_UNITS {
+        errors.push(Violation::new(
+            "config.environment_units",
+            format!("at most {MAX_ENVIRONMENT_UNITS} services"),
+            "deployment.config.environment_units.too_many",
+        ));
+    }
+    for (index, unit) in units.iter().enumerate() {
+        if !is_service_unit(unit) {
+            errors.push(Violation::new(
+                format!("config.environment_units[{index}]"),
+                format!("{unit:?} is not a systemd service name, such as \"app.service\""),
+                "deployment.config.environment_units.invalid",
+            ));
+        } else if units[..index].contains(unit) {
+            errors.push(Violation::new(
+                format!("config.environment_units[{index}]"),
+                format!("{unit:?} is listed twice"),
+                "deployment.config.environment_units.duplicate",
+            ));
+        }
+    }
+}
+
 fn validate_runtime_constraints(input: &DeploymentInput, errors: &mut ViolationList) {
     validate_cloud_init(input, errors);
+    validate_environment_units(input, errors);
 
     // A persistent disk is the VM's own image, booted in place: only the VM
     // runtimes boot on an image file, and only one VM may write it at a time.
@@ -6141,6 +6189,72 @@ mod tests {
             persistent_disk_response(&server, &token, vm_with_cloud_init(cloud_init.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert_eq!(body["config"]["cloud_init"], cloud_init);
+    }
+
+    fn vm_with_environment_units(units: serde_json::Value) -> serde_json::Value {
+        json!({
+            "runtime": "cloud-hypervisor",
+            "name": "vm",
+            "namespace": "ring",
+            "image": "/tmp/vm.raw",
+            "config": { "environment_units": units }
+        })
+    }
+
+    #[tokio::test]
+    async fn create_accepts_environment_units_on_a_vm_and_returns_them() {
+        let app = app_privileged_in(&["ring"]).await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        let units = json!(["app.service", "worker@1.service"]);
+        let (status, codes, body) =
+            persistent_disk_response(&server, &token, vm_with_environment_units(units.clone()))
+                .await;
+        assert_eq!(status, StatusCode::CREATED, "{codes:?}");
+        assert_eq!(body["config"]["environment_units"], units);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_invalid_environment_units() {
+        let app = app_privileged_in(&["ring"]).await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        let mut container = vm_with_environment_units(json!(["app.service"]));
+        container["runtime"] = json!("docker");
+        container["image"] = json!("nginx:1.25");
+        let cases = [
+            (
+                vm_with_environment_units(json!(["../../etc/app.service"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
+                vm_with_environment_units(json!(["app.socket"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
+                vm_with_environment_units(json!(["app.service", "app.service"])),
+                "deployment.config.environment_units.duplicate",
+            ),
+            (
+                vm_with_environment_units(json!(
+                    (0..33).map(|i| format!("s{i}.service")).collect::<Vec<_>>()
+                )),
+                "deployment.config.environment_units.too_many",
+            ),
+            (
+                container,
+                "deployment.config.environment_units.runtime_unsupported",
+            ),
+        ];
+        for (body, code) in cases {
+            let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{code}: {codes:?}"
+            );
+            assert!(codes.contains(&code.to_string()), "{code}: {codes:?}");
+        }
     }
 
     #[tokio::test]

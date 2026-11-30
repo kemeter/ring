@@ -3248,6 +3248,7 @@ mod tests {
             restart_interval: Some(restart_interval.to_string()),
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         deployment
     }

@@ -511,7 +511,7 @@ See [how-to: configure health checks](/documentation/how-to/configure-health-che
 
 Runtime-level configuration: image pull policy, registry credentials.
 
-> **Container runtimes, except `persistent_disk` and `cloud_init`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk` and `cloud_init` are their only fields.
+> **Container runtimes, except `persistent_disk`, `cloud_init` and `environment_units`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk`, `cloud_init` and `environment_units` are their only fields.
 
 ```yaml
 config:
@@ -535,6 +535,7 @@ config:
 | `restart_interval` | Age after which Ring replaces an instance, one at a time, e.g. `24h` or `1h30m`. At least `5m`, at most `365d`. Workers on `docker`, `podman` and `containerd`. See below. |
 | `persistent_disk` | `true` to boot the VM on `image` itself instead of a private copy, and keep it when the instance goes. One instance at a time. `cloud-hypervisor` and `firecracker`. See below. |
 | `cloud_init` | Hostname, SSH keys, users and a cloud-config of your own for the guest. `cloud-hypervisor` and `firecracker`. See below. |
+| `environment_units` | The guest's systemd services that get `environment`, e.g. `["app.service"]`. At most 32. `cloud-hypervisor` and `firecracker`. See below. |
 
 On Docker and Podman, an image pull runs in the background. A start waits up to 2 seconds for it; a longer pull leaves the deployment `pending`, with an `image_pull_started` event, and the start goes ahead on the pass after it ends. A slow or unreachable registry therefore never holds up the other deployments. A pull still running after 10 minutes is reported as failed (`image_pull`).
 
@@ -617,10 +618,30 @@ deployments:
 | `user_data` | A cloud-config of your own: a first line `#cloud-config`, then a YAML mapping, at most 16 KiB, without `merge_how` or `merge_type`. It is merged after Ring's: its lists are appended to Ring's (`packages`, `runcmd`, `write_files`, `users`) and its other keys are kept only where Ring sets none. It runs as root in the guest, so it can still change what Ring set up there (rewrite `/etc/ring/env`, unmount a volume); it never reaches the host. |
 
 - Keys are checked to be real public keys (the type they declare is the one they encode), and all the keys of a deployment add up to at most 256 KiB.
-- Removing a key, a user or `sudo` revokes it at the next boot: at every boot, before cloud-init sets the current keys and sudo rules, Ring has it remove the ones Ring gave before (they carry `ring-managed-key` at the end of their comment) and `/etc/sudoers.d/90-cloud-init-users`. Keys added by hand in the guest are left alone. A removed user's account stays, with a locked password and no Ring key.
+- Removing a key, a user or `sudo` revokes it at the next boot of a new instance: once per instance, before cloud-init sets the current keys and sudo rules, Ring has it remove the ones Ring gave before (they carry `ring-managed-key` at the end of their comment) and `/etc/sudoers.d/90-cloud-init-users`. Keys added by hand in the guest are left alone. A removed user's account stays, with a locked password and no Ring key.
 - The guest needs cloud-init, which every standard cloud image ships. On Firecracker, set `cidata_format = "vfat"` under `[server.runtime.firecracker]` for a stock cloud-init to read the seed, and a squashfs image boots without cloud-init, so `cloud_init` is refused there.
 - The settings apply at every boot of a new instance; with a [`persistent_disk`](#persistent_disk-keep-a-vms-disk), that is every start.
 - Publish port 22 to reach the guest over SSH from the host's network.
+
+### `environment_units`: the services that get the environment
+
+In a VM, `environment` lands in `/etc/ring/env` (mode 0600). Root shells load it, and so do the systemd services `environment_units` names, through a drop-in `EnvironmentFile=-/etc/ring/env` in `/etc/systemd/system/<service>.d/ring-env.conf`:
+
+```yaml
+deployments:
+  app:
+    runtime: cloud-hypervisor
+    image: /var/lib/ring/images/app.raw
+    environment:
+      DATABASE_PASSWORD:
+        secretRef: database-password
+    config:
+      environment_units: ["app.service"]
+```
+
+- No other service gets the environment. A service holds it in its own environment, readable by the user it runs as, so a secret given to every service would reach the image's unprivileged daemons too.
+- Each name is a systemd service, ending in `.service` (`app.service`, `worker@1.service`). A service can also read `/etc/ring/env` itself with its own `EnvironmentFile=`.
+- A service removed from the list loses its drop-in at the next boot of a new instance.
 
 ### `restart_interval`: replace instances on a schedule
 

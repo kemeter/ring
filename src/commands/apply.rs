@@ -145,6 +145,10 @@ struct DeploymentConfig {
     /// guest. Passed through as written: the server validates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cloud_init: Option<serde_json::Value>,
+
+    /// VM runtimes only: the guest's systemd services that get the environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environment_units: Vec<String>,
 }
 
 /// Numeric uid/gid the container runs as (forwarded to Docker's `User`).

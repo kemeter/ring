@@ -253,6 +253,30 @@ pub(crate) struct DeploymentConfig {
     /// keys, a cloud-config of the user's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cloud_init: Option<CloudInitConfig>,
+    /// VM runtimes only: the systemd services of the guest that get the
+    /// deployment's environment, secrets included, e.g. `["app.service"]`.
+    /// Other services get none of it, so an unprivileged daemon of the image
+    /// does not read the secrets from its own environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) environment_units: Vec<String>,
+}
+
+/// Most services `config.environment_units` may name.
+pub(crate) const MAX_ENVIRONMENT_UNITS: usize = 32;
+
+/// Whether `name` is a systemd service unit name, which Ring turns into the
+/// directory `/etc/systemd/system/<name>.d/` of the guest: ASCII letters,
+/// digits and `:_.@-\\`, ending in `.service`, at most 255 bytes.
+pub(crate) fn is_service_unit(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".service") else {
+        return false;
+    };
+    name.len() <= 255
+        && !stem.is_empty()
+        && !stem.starts_with(['.', '-'])
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_.@-\\".contains(&b))
 }
 
 /// `config.cloud_init` of a VM deployment.
