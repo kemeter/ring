@@ -20,6 +20,7 @@ pub(crate) mod persistent_disk;
 pub(crate) mod port_forwarder;
 pub(crate) mod reconnecting;
 pub(crate) mod resources;
+pub(crate) mod starts;
 pub(crate) mod stats;
 pub(crate) mod tap;
 pub(crate) mod virtiofs;

@@ -140,6 +140,8 @@ pub struct CloudHypervisorLifecycle {
     pids: Mutex<HashMap<String, InstanceProcessInfo>>,
     /// How each cloud-hypervisor process this server spawned exited.
     exits: VmExits,
+    /// Starts under way, to tell one cut short from an instance.
+    starts: crate::hypervisor::starts::Starts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +158,7 @@ impl CloudHypervisorLifecycle {
             port_forwarders: Mutex::new(HashMap::new()),
             pids: Mutex::new(HashMap::new()),
             exits: VmExits::default(),
+            starts: Default::default(),
         }
     }
 
@@ -313,6 +316,14 @@ impl CloudHypervisorLifecycle {
                 _ => continue,
             };
             if self.owner_of(&instance_id).await.as_deref() != Some(deployment_id) {
+                continue;
+            }
+            // Not a VM until its start finishes.
+            if self.starts.under_way(&instance_id)
+                || self
+                    .starts
+                    .abandoned(Path::new(&self.config.socket_dir), &instance_id)
+            {
                 continue;
             }
             let socket_str = match entry.path().to_str() {
@@ -1071,6 +1082,10 @@ impl CloudHypervisorLifecycle {
             debug!("Failed to remove share dir {:?}: {}", share_dir, e);
         }
 
+        crate::hypervisor::starts::Starts::remove_marker(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
         // Last, so every other file of the instance always has an owner.
         let _ = tokio::fs::remove_file(self.owner_path(instance_id)).await;
     }
@@ -1101,7 +1116,8 @@ impl CloudHypervisorLifecycle {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            if let Some((id, ".raw" | ".sock")) = split_instance_file(&name)
+            if let Some((id, ".raw" | ".sock" | crate::hypervisor::starts::MARKER_SUFFIX)) =
+                split_instance_file(&name)
                 && !ids.iter().any(|known| known == id)
             {
                 ids.push(id.to_string());
@@ -1175,8 +1191,20 @@ impl InstanceDriver for CloudHypervisorLifecycle {
             .instance_ids(&deployment.id, &deployment.instances)
             .await;
 
+        let socket_dir = PathBuf::from(&self.config.socket_dir);
         let mut observation = Observation::default();
         for instance_id in ids {
+            // Not an instance yet.
+            if self.starts.under_way(&instance_id) {
+                continue;
+            }
+            // A start cut short (its pass timed out, or Ring stopped): what it
+            // spawned goes, rather than counting as a replica or an exit.
+            if self.starts.abandoned(&socket_dir, &instance_id) {
+                warn!("removing {}, whose start never finished", instance_id);
+                self.stop_vm(&instance_id).await;
+                continue;
+            }
             match self.instance_state(&instance_id).await {
                 VmState::Alive => observation.running.push(instance_id),
                 VmState::Ended {
@@ -1213,11 +1241,22 @@ impl InstanceDriver for CloudHypervisorLifecycle {
         );
         self.claim(&instance_id, &deployment.id)
             .map_err(RuntimeError::Io)?;
+        let start = match self
+            .starts
+            .begin(Path::new(&self.config.socket_dir), &instance_id)
+        {
+            Ok(start) => start,
+            Err(e) => {
+                self.stop_vm(&instance_id).await;
+                return Err(RuntimeError::Io(e));
+            }
+        };
         match self
             .start_vm_process(&instance_id, deployment, resolved_mounts)
             .await
         {
             Ok(()) => {
+                start.succeeded();
                 deployment.instances.push(instance_id);
                 Ok(())
             }
@@ -1876,6 +1915,28 @@ mod tests {
         }
     }
 
+    /// A VMM that never serves its API: a start on it waits for its socket.
+    fn silent_vmm(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("silent-vmm");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Whether `pid` is gone, or a zombie waiting to be reaped.
+    fn process_gone(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(true)
+    }
+
     fn touch(dir: &Path, name: &str) {
         std::fs::write(dir.join(name), b"").unwrap();
     }
@@ -2008,6 +2069,49 @@ mod tests {
         assert!(lc.instance_ids(&deployment.id, &[]).await.is_empty());
         // Its owner file goes with it.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A start cut short, as the apply timeout drops its pass, is no replica
+    /// and no exit: the next observation stops the VMM it spawned and removes
+    /// its files.
+    #[tokio::test]
+    async fn a_start_cut_short_leaves_no_replica_and_its_vmm_goes() {
+        let (_, dir) = lifecycle_with_socket_dir();
+        std::fs::write(dir.join("fw"), b"").unwrap();
+        std::fs::write(dir.join("base.raw"), vec![0u8; 4096]).unwrap();
+        let socket_dir = dir.join("sockets");
+        let lc = CloudHypervisorLifecycle::new(CloudHypervisorRuntimeConfig {
+            binary_path: silent_vmm(&dir),
+            firmware_path: dir.join("fw").to_string_lossy().into_owned(),
+            socket_dir: socket_dir.to_string_lossy().into_owned(),
+            ..CloudHypervisorRuntimeConfig::default()
+        });
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.image = dir.join("base.raw").to_string_lossy().into_owned();
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            lc.start_instance(&mut deployment, &[]),
+        )
+        .await;
+        assert!(cut.is_err(), "the start was meant to be cut short");
+        let ids = lc.instance_ids(&deployment.id, &[]).await;
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let pid = lc.process_info(&ids[0]).expect("the VMM was spawned").pid;
+
+        let observation = lc.observe(&deployment).await.unwrap();
+        assert!(observation.running.is_empty(), "{:?}", observation.running);
+        assert!(observation.terminated.is_empty());
+        assert!(
+            process_gone(pid),
+            "the VMM of the abandoned start still runs"
+        );
+        let left: Vec<_> = std::fs::read_dir(&socket_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
