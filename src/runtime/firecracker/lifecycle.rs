@@ -17,6 +17,7 @@ use crate::config::server::FirecrackerConfig;
 use crate::hypervisor::cloud_init::{GuestMount, GuestNet};
 use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::host_net::{InstanceNet, cid_for_instance};
+use crate::hypervisor::image::VmImage;
 use crate::hypervisor::instance_driver::{InstanceDriver, Observation};
 use crate::hypervisor::lifecycle_trait::{Log, RuntimeLifecycle, classify_log, extract_date};
 use crate::hypervisor::port_forwarder::{self, PortForwarder};
@@ -475,13 +476,10 @@ impl FirecrackerLifecycle {
                 self.config.kernel_path
             )));
         }
-        if !Path::new(&deployment.image).exists() {
-            return Err(RuntimeError::ImageNotFound(format!(
-                "rootfs image '{}' not found on host",
-                deployment.image
-            )));
-        }
-        crate::hypervisor::persistent_disk::check_bootable(Path::new(&deployment.image))?;
+        // Opened once and checked against what admission allowed: everything
+        // below reads the image through this open file, never by its path
+        // again (see `VmImage`).
+        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
 
         // Admission control before the rootfs copy and the VM boot. A microVM
         // reserves its whole memory at boot, so an over-ask dies on an opaque
@@ -504,7 +502,7 @@ impl FirecrackerLifecycle {
             .config
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
-        let squashfs = super::initramfs::is_squashfs(Path::new(&deployment.image));
+        let squashfs = image.is_squashfs();
         // The API refuses it too, but the image may have changed since.
         if squashfs
             && deployment
@@ -549,31 +547,25 @@ impl FirecrackerLifecycle {
         } else if persistent {
             // The VM boots on the image itself, through a link that teardown
             // removes without touching the disk.
-            crate::hypervisor::persistent_disk::attach(
-                Path::new(&deployment.image),
-                Path::new(&rootfs_rw),
-                ".ext4",
-            )?;
+            crate::hypervisor::persistent_disk::attach(&image, Path::new(&rootfs_rw), ".ext4")?;
             None
         } else {
             // Firecracker mutates the rootfs in place; give each VM a private
             // copy so replicas and reboots don't share guest state.
-            std::fs::copy(&deployment.image, &rootfs_rw).map_err(|e| {
-                // A partial copy would read as an instance that ended.
-                let _ = std::fs::remove_file(&rootfs_rw);
-                RuntimeError::VmStartFailed(format!(
-                    "could not copy rootfs '{}' -> '{}': {}",
-                    deployment.image, rootfs_rw, e
-                ))
-            })?;
+            image.copy_to(Path::new(&rootfs_rw)).await?;
             None
         };
+        // A VM booting on the image itself (a squashfs lower layer, a
+        // persistent disk) gets it open, and opens nothing by its path.
+        let boots_on_image = squashfs || persistent;
+        let inherited = image.inherited_path();
         let rootfs = match &initrd {
             Some(initrd) => RootDisks::Overlay {
-                lower: &deployment.image,
+                lower: &inherited,
                 upper: &rootfs_rw,
                 initrd,
             },
+            None if persistent => RootDisks::Copy { rootfs: &inherited },
             None => RootDisks::Copy { rootfs: &rootfs_rw },
         };
 
@@ -607,13 +599,16 @@ impl FirecrackerLifecycle {
             };
 
         // Spawn the firecracker process bound to its API socket.
-        let mut child = match tokio::process::Command::new(&self.config.binary_path)
+        let mut command = tokio::process::Command::new(&self.config.binary_path);
+        command
             .arg("--api-sock")
             .arg(&socket_path)
             .stdout(out)
-            .stderr(err)
-            .spawn()
-        {
+            .stderr(err);
+        if boots_on_image {
+            image.pass_to(&mut command);
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = std::fs::remove_file(&rootfs_rw);
@@ -2504,6 +2499,7 @@ mod tests {
         });
         let mut deployment = job_deployment(DeploymentStatus::Running);
         deployment.image = dir.join("rootfs.ext4").to_string_lossy().into_owned();
+        deployment.admitted_image = crate::models::security_level::AdmittedImage::Any;
 
         let cut = tokio::time::timeout(
             std::time::Duration::from_millis(1500),
@@ -2602,6 +2598,7 @@ mod tests {
 
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,

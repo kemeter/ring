@@ -666,6 +666,10 @@ pub(crate) struct Deployment {
     /// its instances, and while backing off or failed (`reason` says why).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub(crate) waiting: Option<Waiting>,
+    /// What admission lets a VM boot on, set by the scheduler before a start.
+    /// Never stored nor returned.
+    #[serde(skip)]
+    pub(crate) admitted_image: crate::models::security_level::AdmittedImage,
 }
 
 /// The last crash or refused start of a deployment that still has instances
@@ -866,6 +870,7 @@ impl From<DeploymentRow> for Deployment {
     fn from(row: DeploymentRow) -> Self {
         let id = row.id;
         Deployment {
+            admitted_image: Default::default(),
             id: id.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1613,6 +1618,7 @@ mod tests {
 
     fn worker(id: &str, restart_count: u32) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: chrono::Utc::now().to_string(),
             updated_at: None,

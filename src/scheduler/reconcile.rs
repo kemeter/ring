@@ -803,6 +803,7 @@ mod tests {
 
     fn worker(replicas: u32) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "w1".to_string(),
             created_at: now().to_string(),
             updated_at: None,

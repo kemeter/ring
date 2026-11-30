@@ -121,6 +121,47 @@ pub(crate) struct Breach {
     pub(crate) message: String,
 }
 
+/// What admission lets a VM boot on, decided by the scheduler right before it
+/// starts an instance. The runtime opens the image once and checks the file it
+/// opened against it, so a link swapped in after the check cannot make it
+/// boot on (or copy) a file the check never saw.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum AdmittedImage {
+    /// Not decided: a VM runtime refuses to start.
+    #[default]
+    Undecided,
+    /// The namespace's level allows any image.
+    Any,
+    /// Only the file at this real path, which lies under the allowed image
+    /// paths.
+    At(std::path::PathBuf),
+    /// The image is not allowed.
+    Refused,
+}
+
+impl AdmittedImage {
+    /// What admission lets `deployment` boot on, at `level`.
+    pub(crate) fn decide(
+        deployment: &Deployment,
+        level: SecurityLevel,
+        allowed_image_paths: &[HostPathPrefix],
+    ) -> Self {
+        if level == SecurityLevel::Privileged {
+            return Self::Any;
+        }
+        match std::fs::canonicalize(&deployment.image) {
+            Ok(real)
+                if allowed_image_paths
+                    .iter()
+                    .any(|prefix| prefix.holds(&real.to_string_lossy())) =>
+            {
+                Self::At(real)
+            }
+            _ => Self::Refused,
+        }
+    }
+}
+
 /// The runtimes that run the workload as a process on the host. The VM
 /// runtimes boot their own kernel, so the user inside the guest says nothing
 /// about the host.
@@ -259,6 +300,7 @@ mod tests {
 
     fn deployment() -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "dep-0001".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -513,6 +555,36 @@ mod tests {
             .map(|b| b.code)
             .collect();
         assert_eq!(found, ["deployment.image.forbidden"]);
+    }
+
+    #[test]
+    fn admission_lets_a_vm_boot_on_the_real_path_it_checked_only() {
+        let dir = std::env::temp_dir().join(format!("ring-admit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::write(dir.join("images/vm.raw"), b"disk").unwrap();
+        std::fs::write(dir.join("elsewhere.raw"), b"disk").unwrap();
+        std::os::unix::fs::symlink(dir.join("images/vm.raw"), dir.join("images/link.raw")).unwrap();
+        let images = allowed(&[dir.join("images").to_str().unwrap()]);
+        let vm = |image: &str| Deployment {
+            runtime: "cloud-hypervisor".to_string(),
+            image: dir.join(image).to_string_lossy().into_owned(),
+            ..deployment()
+        };
+
+        assert_eq!(
+            AdmittedImage::decide(&vm("images/link.raw"), SecurityLevel::Baseline, &images),
+            AdmittedImage::At(dir.join("images/vm.raw"))
+        );
+        assert_eq!(
+            AdmittedImage::decide(&vm("elsewhere.raw"), SecurityLevel::Baseline, &images),
+            AdmittedImage::Refused
+        );
+        assert_eq!(
+            AdmittedImage::decide(&vm("elsewhere.raw"), SecurityLevel::Privileged, &images),
+            AdmittedImage::Any
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

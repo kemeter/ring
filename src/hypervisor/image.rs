@@ -1,0 +1,378 @@
+//! The image a VM boots on, opened once.
+//!
+//! Admission checks the image's real path; the runtime then reads the image to
+//! probe it, copies it, or hands it to the VMM. Each of those used to open it
+//! again by path: a link swapped in between the check and an open made Ring
+//! copy, or boot on, a file the check never saw. The image is now opened once,
+//! the file opened is checked against what admission allowed, and everything
+//! after goes through that open file: the probe and the copy read it, and a
+//! VMM booting on the image itself (a persistent disk, a squashfs root) gets it
+//! as an inherited descriptor, `/proc/self/fd/<n>`, which it keeps for as long
+//! as it runs, guest reboots included.
+
+use crate::hypervisor::error::RuntimeError;
+use crate::hypervisor::persistent_disk::DiskId;
+use crate::models::security_level::AdmittedImage;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) struct VmImage {
+    file: std::fs::File,
+    real: PathBuf,
+    id: DiskId,
+}
+
+impl VmImage {
+    /// Open the image of a VM, as admission allowed it (`admitted`).
+    ///
+    /// Refused when the image is missing, is not a regular file or a block
+    /// device (a FIFO would block the copy, a character device feed it
+    /// endless data), or when the file opened is not the one admission
+    /// allowed.
+    pub(crate) fn open(image: &str, admitted: &AdmittedImage) -> Result<Self, RuntimeError> {
+        let refused = |why: &str| RuntimeError::ImageNotAdmitted(format!("{image}: {why}"));
+        match admitted {
+            AdmittedImage::Undecided => return Err(refused("no admission decision")),
+            AdmittedImage::Refused => {
+                return Err(refused("not under the allowed image paths"));
+            }
+            AdmittedImage::Any | AdmittedImage::At(_) => {}
+        }
+
+        // Non-blocking, so opening a FIFO does not wait for a writer: it is
+        // refused below, once open.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(image)
+            .map_err(|e| RuntimeError::ImageNotFound(format!("{image}: {e}")))?;
+        let meta = file.metadata().map_err(RuntimeError::Io)?;
+        let id = if meta.file_type().is_block_device() {
+            DiskId::Block { rdev: meta.rdev() }
+        } else if meta.is_file() {
+            DiskId::File {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        } else {
+            return Err(RuntimeError::ImageNotFound(format!(
+                "{image}: a VM image must be a regular file or a block device"
+            )));
+        };
+        // Where the file opened really lies, links resolved at open time.
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(RuntimeError::Io)?;
+        if let AdmittedImage::At(allowed) = admitted
+            && &real != allowed
+        {
+            return Err(refused(&format!(
+                "it now leads to {}, not to {} that admission allowed",
+                real.display(),
+                allowed.display()
+            )));
+        }
+        Ok(Self { file, real, id })
+    }
+
+    /// The real path of the file opened.
+    pub(crate) fn real_path(&self) -> &Path {
+        &self.real
+    }
+
+    /// What the disk is, whatever path reaches it.
+    pub(crate) fn disk_id(&self) -> DiskId {
+        self.id
+    }
+
+    /// Whether the image is a squashfs, from its magic number.
+    pub(crate) fn is_squashfs(&self) -> bool {
+        let mut magic = [0u8; 4];
+        self.file.read_exact_at(&mut magic, 0).is_ok() && &magic == b"hsqs"
+    }
+
+    /// The path under which a process started with [`Self::pass_to`] opens
+    /// the image.
+    pub(crate) fn inherited_path(&self) -> String {
+        format!("/proc/self/fd/{}", self.file.as_raw_fd())
+    }
+
+    /// Let the process `command` starts inherit the open image, under
+    /// [`Self::inherited_path`]. Only that process: the descriptor stays
+    /// close-on-exec in Ring, for every other process it starts.
+    pub(crate) fn pass_to(&self, command: &mut tokio::process::Command) {
+        let fd = self.file.as_raw_fd();
+        // SAFETY: runs in the child between fork and exec, where only
+        // async-signal-safe calls are allowed; fcntl is one. It changes the
+        // child's descriptor table only.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// Copy the image to `destination`, a new file, keeping it sparse: holes
+    /// stay holes, and so do blocks of zeroes. The copy stops when the future
+    /// is dropped (the start was cut short).
+    pub(crate) async fn copy_to(&self, destination: &Path) -> Result<(), RuntimeError> {
+        let source = self.file.try_clone().map_err(RuntimeError::Io)?;
+        let destination_path = destination.to_path_buf();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+
+        let copied = tokio::task::spawn_blocking(move || {
+            sparse_copy(&source, &destination_path, &cancelled)
+        })
+        .await
+        .map_err(|e| RuntimeError::Other(format!("the image copy panicked: {e}")))?;
+        copied.map_err(|e| {
+            // A partial copy would read as an instance that ended.
+            let _ = std::fs::remove_file(destination);
+            RuntimeError::VmStartFailed(format!(
+                "could not copy the image {} to {}: {e}",
+                self.real.display(),
+                destination.display()
+            ))
+        })
+    }
+}
+
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// Copy `source` to the new file `destination`, writing only the non-zero
+/// blocks of the source's data extents.
+fn sparse_copy(
+    source: &std::fs::File,
+    destination: &Path,
+    cancelled: &AtomicBool,
+) -> std::io::Result<()> {
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)?;
+    let size = file_size(source)?;
+    let fd = source.as_raw_fd();
+    let mut buffer = vec![0u8; COPY_CHUNK];
+    let mut offset: u64 = 0;
+    while offset < size {
+        // The next data extent. Where the source cannot tell (a block
+        // device, a filesystem without SEEK_DATA), the rest of the file.
+        let start = match seek(fd, offset, libc::SEEK_DATA) {
+            Ok(start) => start,
+            // No data past `offset`.
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => break,
+            Err(_) => offset,
+        };
+        if start >= size {
+            break;
+        }
+        let end = seek(fd, start, libc::SEEK_HOLE).map_or(size, |hole| hole.min(size));
+        let mut position = start;
+        while position < end {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "the start was cut short",
+                ));
+            }
+            let length = ((end - position) as usize).min(COPY_CHUNK);
+            let chunk = &mut buffer[..length];
+            source.read_exact_at(chunk, position)?;
+            if chunk.iter().any(|&b| b != 0) {
+                out.write_all_at(chunk, position)?;
+            }
+            position += length as u64;
+        }
+        offset = end;
+    }
+    // Holes up to the end, whatever was written last.
+    out.set_len(size)?;
+    out.sync_all()
+}
+
+fn file_size(file: &std::fs::File) -> std::io::Result<u64> {
+    let meta = file.metadata()?;
+    if meta.file_type().is_block_device() {
+        // A block device reports no size in its metadata.
+        seek(file.as_raw_fd(), 0, libc::SEEK_END)
+    } else {
+        Ok(meta.len())
+    }
+}
+
+fn seek(fd: i32, offset: u64, whence: i32) -> std::io::Result<u64> {
+    // SAFETY: lseek on a descriptor owned by a live `File`.
+    let at = unsafe { libc::lseek(fd, offset as libc::off_t, whence) };
+    if at < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(at as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ring-vm-image-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir.canonicalize().unwrap())
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+        fn file(&self, name: &str, content: &[u8]) -> String {
+            std::fs::write(self.path(name), content).unwrap();
+            self.path(name).to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_what_admission_allowed_is_opened() {
+        let s = Scratch::new();
+        let image = s.file("vm.raw", b"disk");
+        assert!(VmImage::open(&image, &AdmittedImage::Any).is_ok());
+        assert!(VmImage::open(&image, &AdmittedImage::At(s.path("vm.raw"))).is_ok());
+        for admitted in [AdmittedImage::Undecided, AdmittedImage::Refused] {
+            assert!(matches!(
+                VmImage::open(&image, &admitted),
+                Err(RuntimeError::ImageNotAdmitted(_))
+            ));
+        }
+    }
+
+    /// Admission saw the link lead to an allowed image; it was swapped for one
+    /// leading elsewhere before the runtime opened it.
+    #[test]
+    fn a_link_swapped_after_admission_is_refused() {
+        let s = Scratch::new();
+        s.file("allowed.raw", b"tenant a");
+        s.file("other.raw", b"tenant b");
+        let link = s.path("vm.raw");
+        std::os::unix::fs::symlink(s.path("allowed.raw"), &link).unwrap();
+        let admitted = AdmittedImage::At(std::fs::canonicalize(&link).unwrap());
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(s.path("other.raw"), &link).unwrap();
+
+        let err = VmImage::open(&link.to_string_lossy(), &admitted)
+            .err()
+            .unwrap();
+        assert!(matches!(err, RuntimeError::ImageNotAdmitted(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let s = Scratch::new();
+        let fifo = s.path("image.fifo");
+        let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid C string for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let err = VmImage::open(&fifo.to_string_lossy(), &AdmittedImage::Any)
+            .err()
+            .unwrap();
+        assert!(matches!(err, RuntimeError::ImageNotFound(_)), "{err:?}");
+        assert!(matches!(
+            VmImage::open(&s.path("absent").to_string_lossy(), &AdmittedImage::Any),
+            Err(RuntimeError::ImageNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn the_squashfs_probe_reads_the_open_file() {
+        let s = Scratch::new();
+        let squashfs = s.file("root.squashfs", b"hsqs and the rest");
+        let ext4 = s.file("root.ext4", b"not a squashfs");
+        assert!(
+            VmImage::open(&squashfs, &AdmittedImage::Any)
+                .unwrap()
+                .is_squashfs()
+        );
+        assert!(
+            !VmImage::open(&ext4, &AdmittedImage::Any)
+                .unwrap()
+                .is_squashfs()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_copy_is_identical_and_stays_sparse() {
+        let s = Scratch::new();
+        let source = s.path("vm.raw");
+        {
+            let f = std::fs::File::create(&source).unwrap();
+            f.set_len(64 * 1024 * 1024).unwrap();
+            f.write_all_at(b"boot sector", 0).unwrap();
+            f.write_all_at(b"data", 40 * 1024 * 1024).unwrap();
+            // A block of zeroes written for real.
+            f.write_all_at(&vec![0u8; 2 * COPY_CHUNK], 8 * 1024 * 1024)
+                .unwrap();
+        }
+        let image = VmImage::open(&source.to_string_lossy(), &AdmittedImage::Any).unwrap();
+        let copy = s.path("copy.raw");
+        image.copy_to(&copy).await.unwrap();
+
+        assert_eq!(
+            std::fs::read(&copy).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        let allocated = std::fs::metadata(&copy).unwrap().blocks() * 512;
+        assert!(allocated < 4 * 1024 * 1024, "{allocated} bytes allocated");
+        // Never over an existing file.
+        assert!(image.copy_to(&copy).await.is_err());
+        assert!(!copy.exists(), "a failed copy removes what it wrote");
+    }
+
+    /// A process given the image opens it through the inherited descriptor,
+    /// whatever the path leads to since.
+    #[tokio::test]
+    async fn the_vmm_reads_the_file_that_was_checked() {
+        let s = Scratch::new();
+        let image = s.file("vm.raw", b"checked");
+        let opened = VmImage::open(&image, &AdmittedImage::Any).unwrap();
+        std::fs::remove_file(&image).unwrap();
+        s.file("vm.raw", b"swapped");
+
+        let mut command = tokio::process::Command::new("cat");
+        command.arg(opened.inherited_path());
+        opened.pass_to(&mut command);
+        let out = command.output().await.unwrap();
+        assert_eq!(
+            out.stdout,
+            b"checked",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Another process started by Ring does not get it.
+        let out = tokio::process::Command::new("cat")
+            .arg(opened.inherited_path())
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+    }
+}

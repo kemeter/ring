@@ -446,17 +446,6 @@ fn validate_cloud_init(input: &DeploymentInput, errors: &mut ViolationList) {
         ));
         return;
     }
-    // A squashfs image boots through ring-init, which does not run cloud-init.
-    if input.runtime == "firecracker"
-        && crate::runtime::firecracker::is_squashfs(std::path::Path::new(&input.image))
-    {
-        errors.push(Violation::new(
-            "config.cloud_init",
-            "a squashfs image boots without cloud-init; use an ext4 image with cloud-init",
-            "deployment.config.cloud_init.runtime_unsupported",
-        ));
-    }
-
     if let Some(hostname) = &access.hostname
         && (hostname.len() > 253
             || !hostname
@@ -722,7 +711,11 @@ async fn published_port_conflicts(pool: &Db, input: &DeploymentInput) -> Violati
 /// The runtime also refuses a held disk, but only once the VM starts. The same
 /// namespace and name is a redeploy, which replaces its holder. Disks are
 /// compared by identity, so a hard link or another path to them still counts.
-async fn persistent_disk_conflicts(pool: &Db, input: &DeploymentInput, errors: &mut ViolationList) {
+async fn persistent_disk_conflicts(
+    pool: &Db,
+    input: &deployments::Deployment,
+    errors: &mut ViolationList,
+) {
     const VM_RUNTIMES: [&str; 2] = ["cloud-hypervisor", "firecracker"];
     if !VM_RUNTIMES.contains(&input.runtime.as_str()) {
         return;
@@ -978,6 +971,43 @@ fn validate_environment_units(input: &DeploymentInput, errors: &mut ViolationLis
     }
 }
 
+/// What the image's content rules out: a squashfs root boots through ring-init,
+/// without cloud-init, and is read-only. Refused here rather than at boot,
+/// where the deployment it replaces would already be gone. Reads the image, so
+/// it runs once the request is authorized and the image admitted: an image the
+/// caller may not use is never opened on their behalf.
+fn validate_image_content(input: &deployments::Deployment, errors: &mut ViolationList) {
+    if input.runtime != "firecracker" {
+        return;
+    }
+    let config = input.config.as_ref();
+    let wants_cloud_init = config.is_some_and(|c| c.cloud_init.is_some());
+    let persistent = config.is_some_and(|c| c.persistent_disk);
+    if !(wants_cloud_init || persistent) {
+        return;
+    }
+    let admitted = crate::models::security_level::AdmittedImage::Any;
+    let squashfs = crate::hypervisor::image::VmImage::open(&input.image, &admitted)
+        .is_ok_and(|image| image.is_squashfs());
+    if !squashfs {
+        return;
+    }
+    if wants_cloud_init {
+        errors.push(Violation::new(
+            "config.cloud_init",
+            "a squashfs image boots without cloud-init; use an ext4 image with cloud-init",
+            "deployment.config.cloud_init.runtime_unsupported",
+        ));
+    }
+    if persistent {
+        errors.push(Violation::new(
+            "image",
+            "a squashfs image is read-only and cannot be a persistent disk; use an ext4 image",
+            "deployment.image.persistent_disk_read_only",
+        ));
+    }
+}
+
 fn validate_runtime_constraints(input: &DeploymentInput, errors: &mut ViolationList) {
     validate_cloud_init(input, errors);
     validate_environment_units(input, errors);
@@ -1010,17 +1040,6 @@ fn validate_runtime_constraints(input: &DeploymentInput, errors: &mut ViolationL
                 "autoscale",
                 "a persistent disk is written by one VM at a time; it cannot be autoscaled",
                 "deployment.autoscale.persistent_disk_conflict",
-            ));
-        }
-        // Refused here rather than at boot, where the deployment it replaces
-        // would already be gone.
-        if input.runtime == "firecracker"
-            && crate::runtime::firecracker::is_squashfs(std::path::Path::new(&input.image))
-        {
-            errors.push(Violation::new(
-                "image",
-                "a squashfs image is read-only and cannot be a persistent disk; use an ext4 image",
-                "deployment.image.persistent_disk_read_only",
             ));
         }
     }
@@ -1466,7 +1485,6 @@ pub(crate) async fn create(
     validate_cross_field_constraints(&input, &mut violations);
     if violations.is_empty() {
         violations = published_port_conflicts(&pool, &input).await;
-        persistent_disk_conflicts(&pool, &input, &mut violations).await;
     }
     if !violations.is_empty() {
         return violations.into_response();
@@ -1513,6 +1531,7 @@ pub(crate) async fn create(
     };
 
     let deployment = deployments::Deployment {
+        admitted_image: Default::default(),
         id: Uuid::new_v4().to_string(),
         name: input.name.clone(),
         runtime: input.runtime.clone(),
@@ -1582,6 +1601,16 @@ pub(crate) async fn create(
         for breach in breaches {
             violations.push(Violation::new(breach.field, breach.message, breach.code));
         }
+        return violations.into_response();
+    }
+
+    // The checks that read the image, once the caller may use it.
+    let mut violations = ViolationList::new();
+    validate_image_content(&deployment, &mut violations);
+    if violations.is_empty() {
+        persistent_disk_conflicts(&pool, &deployment, &mut violations).await;
+    }
+    if !violations.is_empty() {
         return violations.into_response();
     }
 
@@ -6102,6 +6131,30 @@ mod tests {
             codes.contains(&"deployment.image.persistent_disk_read_only".to_string()),
             "{codes:?}"
         );
+    }
+
+    /// The image of a namespace that may not use it is never read: the caller
+    /// learns it is refused, not what the file holds.
+    #[tokio::test]
+    async fn an_image_a_namespace_may_not_use_is_not_probed() {
+        let dir = std::env::temp_dir().join(format!("ring-sqfs-probe-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("rootfs.squashfs");
+        std::fs::write(&image, b"hsqs and the rest of a squashfs").unwrap();
+
+        // `ring` is at the baseline level, and the image under no allowed path.
+        let app = TestApp::anonymous().await;
+        app.namespace_at("ring", SecurityLevel::Baseline).await;
+        let app = app.router();
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        let mut body = persistent_vm("fc", image.to_str().unwrap());
+        body["runtime"] = json!("firecracker");
+        body["config"]["cloud_init"] = json!({ "hostname": "fc" });
+        let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(codes, vec!["deployment.image.forbidden".to_string()]);
     }
 
     #[tokio::test]

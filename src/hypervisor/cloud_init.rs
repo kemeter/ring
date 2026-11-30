@@ -821,6 +821,7 @@ mod tests {
 
     fn empty_deployment(id: &str) -> crate::models::deployments::Deployment {
         crate::models::deployments::Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: String::new(),
             updated_at: None,

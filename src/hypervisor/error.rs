@@ -47,6 +47,11 @@ pub enum RuntimeError {
     /// guests without isolation.
     #[error("guest network isolation unavailable: {0}")]
     GuestIsolationUnavailable(String),
+    /// The image the runtime opened is not one admission allowed: it changed
+    /// since the check (a link swapped), or no check was made. The scheduler
+    /// checks again before the next start.
+    #[error("image not admitted: {0}")]
+    ImageNotAdmitted(String),
     /// Permanent (best-effort): the host doesn't have enough free memory to
     /// honour the deployment's requested/limited memory at boot time. Retrying
     /// on the next scheduler tick won't help — the memory isn't coming back on

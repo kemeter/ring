@@ -6,6 +6,7 @@ use crate::config::config::get_config_dir;
 use crate::config::server::CloudHypervisorConfig;
 use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::host_net::cid_for_instance;
+use crate::hypervisor::image::VmImage;
 use crate::hypervisor::instance_driver::{InstanceDriver, Observation};
 use crate::hypervisor::lifecycle_trait::{Log, RuntimeLifecycle, classify_log, extract_date};
 use crate::hypervisor::port_forwarder::{self, PortForwarder};
@@ -515,12 +516,11 @@ impl CloudHypervisorLifecycle {
         crate::runtime::config_files::create_private_dir(Path::new(&self.config.socket_dir))
             .map_err(RuntimeError::Io)?;
 
-        // Permanent: missing VM image. The operator must fix the deployment.
-        let base_image = PathBuf::from(&deployment.image);
-        if !base_image.exists() {
-            return Err(RuntimeError::ImageNotFound(deployment.image.clone()));
-        }
-        crate::hypervisor::persistent_disk::check_bootable(&base_image)?;
+        // Opened once and checked against what admission allowed: everything
+        // below reads the image through this open file, never by its path
+        // again (see `VmImage`). Permanent when missing: the operator must fix
+        // the deployment.
+        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
 
         // Pre-check every published port before doing any expensive work
         // (image copy, virtiofsd spawn, VM boot). Mirrors docker compose's
@@ -556,29 +556,18 @@ impl CloudHypervisorLifecycle {
             .config
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
-        if persistent {
-            // The VM boots on the image itself, through a link that teardown
-            // removes without touching the disk.
-            crate::hypervisor::persistent_disk::attach(&base_image, &instance_image, ".raw")?;
-        } else if !instance_image.exists() {
-            let output = Command::new("cp")
-                .args([
-                    "--sparse=always",
-                    Self::path_str(&base_image)?,
-                    Self::path_str(&instance_image)?,
-                ])
-                .output()
-                .await
-                .map_err(RuntimeError::Io)?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(RuntimeError::VmStartFailed(format!(
-                    "Failed to copy VM image: {}",
-                    stderr
-                )));
+        let disk_path = if persistent {
+            // The VM boots on the image itself, which it inherits open. The
+            // link records which instance holds the disk; teardown removes it
+            // without touching the disk.
+            crate::hypervisor::persistent_disk::attach(&image, &instance_image, ".raw")?;
+            image.inherited_path()
+        } else {
+            if !instance_image.exists() {
+                image.copy_to(&instance_image).await?;
             }
-        }
+            Self::path_str(&instance_image)?.to_string()
+        };
 
         // Parse resource limits
         let (vcpus, memory_mb) = parse_resources(deployment);
@@ -590,6 +579,9 @@ impl CloudHypervisorLifecycle {
         command.arg("--api-socket").arg(socket_str);
         if let Some(seccomp) = &self.config.seccomp {
             command.arg("--seccomp").arg(seccomp);
+        }
+        if persistent {
+            image.pass_to(&mut command);
         }
         let mut child = command
             .stdout(Stdio::null())
@@ -753,7 +745,7 @@ impl CloudHypervisorLifecycle {
         // vars, virtio-fs mounts, a static network config) and on every boot
         // of a persistent disk (see `seed_needed`).
         let mut disks = vec![DiskConfig {
-            path: Self::path_str(&instance_image)?.to_string(),
+            path: disk_path,
             readonly: Some(false),
             image_type: Some(RAW_IMAGE.to_string()),
         }];
@@ -1635,6 +1627,7 @@ mod tests {
     #[test]
     fn parse_resources_defaults() {
         let deployment = Deployment {
+            admitted_image: Default::default(),
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1676,6 +1669,7 @@ mod tests {
     #[test]
     fn parse_resources_with_limits() {
         let deployment = Deployment {
+            admitted_image: Default::default(),
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1881,6 +1875,7 @@ mod tests {
 
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -2089,6 +2084,7 @@ mod tests {
         });
         let mut deployment = job_deployment(DeploymentStatus::Running);
         deployment.image = dir.join("base.raw").to_string_lossy().into_owned();
+        deployment.admitted_image = crate::models::security_level::AdmittedImage::Any;
 
         let cut = tokio::time::timeout(
             std::time::Duration::from_millis(1500),

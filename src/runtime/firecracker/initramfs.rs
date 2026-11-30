@@ -148,21 +148,6 @@ fn pad(out: &mut Vec<u8>) {
     }
 }
 
-/// Whether the file at `path` is a squashfs image, from its magic number.
-pub(crate) fn is_squashfs(path: &Path) -> bool {
-    use std::io::Read;
-
-    // Only a regular file is read: opening a FIFO would block.
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return false;
-    }
-    let mut magic = [0u8; 4];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"hsqs"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,21 +279,6 @@ mod tests {
         let dir = temp_dir("missing");
         let err = ensure(&dir.join("nope"), &dir).unwrap_err().to_string();
         assert!(err.contains("init_path"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn squashfs_is_recognised_by_its_magic() {
-        let dir = temp_dir("magic");
-        let squashfs = dir.join("image.squashfs");
-        let ext4 = dir.join("image.ext4");
-        std::fs::write(&squashfs, b"hsqs\x00\x00\x00\x00").unwrap();
-        std::fs::write(&ext4, vec![0u8; 2048]).unwrap();
-
-        assert!(is_squashfs(&squashfs));
-        assert!(!is_squashfs(&ext4));
-        assert!(!is_squashfs(&dir.join("absent")));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
