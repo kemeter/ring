@@ -227,6 +227,57 @@ impl CloudHypervisorLifecycle {
         format!("ch-{}-", &deployment_id[..8.min(deployment_id.len())])
     }
 
+    /// `<instance>.owner`, holding the full id of the deployment the instance
+    /// belongs to. An instance id only carries the first 8 characters of it,
+    /// to keep socket paths short, and two deployments can share those.
+    fn owner_path(&self, instance_id: &str) -> PathBuf {
+        PathBuf::from(&self.config.socket_dir).join(format!("{}.owner", instance_id))
+    }
+
+    /// The deployment an instance belongs to, as its owner file says. None for
+    /// an instance started before owner files, or whose file is unreadable.
+    async fn owner_of(&self, instance_id: &str) -> Option<String> {
+        tokio::fs::read_to_string(self.owner_path(instance_id))
+            .await
+            .ok()
+    }
+
+    /// Write the owner file of a new instance, before anything else of it
+    /// exists, so no file of the instance is ever without an owner.
+    fn claim(&self, instance_id: &str, deployment_id: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        crate::runtime::config_files::create_private_dir(Path::new(&self.config.socket_dir))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.owner_path(instance_id))?
+            .write_all(deployment_id.as_bytes())
+    }
+
+    /// Whether an instance belongs to a deployment: its owner file names the
+    /// deployment, or, for an instance started before owner files, the
+    /// deployment recorded it, and then it gets its owner file. Never by the
+    /// id prefix alone, which another deployment can share.
+    async fn belongs_to(
+        &self,
+        instance_id: &str,
+        deployment_id: &str,
+        recorded: &[String],
+    ) -> bool {
+        match self.owner_of(instance_id).await {
+            Some(owner) => owner == deployment_id,
+            None if recorded.iter().any(|known| known == instance_id) => {
+                if let Err(e) = self.claim(instance_id, deployment_id) {
+                    warn!("cannot record the owner of {}: {}", instance_id, e);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The file name of the cloud-hypervisor binary, as a process started from
     /// it shows in its command line.
     fn binary_name(&self) -> &str {
@@ -261,6 +312,9 @@ impl CloudHypervisorLifecycle {
                 Some((id, ".sock")) if id.starts_with(&prefix) => id.to_string(),
                 _ => continue,
             };
+            if self.owner_of(&instance_id).await.as_deref() != Some(deployment_id) {
+                continue;
+            }
             let socket_str = match entry.path().to_str() {
                 Some(s) => s.to_string(),
                 None => continue,
@@ -924,9 +978,9 @@ impl CloudHypervisorLifecycle {
     /// no live VM (per-instance disks, console logs, share dirs, etc.).
     /// Used when CH exited on its own and we have no specific instance_id
     /// to target — typical for `kind: job` after the guest powered off.
-    /// The deployment-id prefix narrows the scan so sibling deployments are
-    /// not touched.
-    async fn cleanup_orphaned_artifacts(&self, deployment_id: &str) {
+    /// Only the deployment's own instances are touched: those its owner files
+    /// name, or that it recorded.
+    async fn cleanup_orphaned_artifacts(&self, deployment_id: &str, recorded: &[String]) {
         let prefix = Self::deployment_prefix(deployment_id);
         let mut entries = match tokio::fs::read_dir(&self.config.socket_dir).await {
             Ok(e) => e,
@@ -946,7 +1000,9 @@ impl CloudHypervisorLifecycle {
             }
         }
         for instance_id in seen_ids {
-            self.cleanup_instance_artifacts(&instance_id).await;
+            if self.belongs_to(&instance_id, deployment_id, recorded).await {
+                self.cleanup_instance_artifacts(&instance_id).await;
+            }
         }
     }
 
@@ -1014,11 +1070,27 @@ impl CloudHypervisorLifecycle {
         if let Err(e) = tokio::fs::remove_dir_all(&share_dir).await {
             debug!("Failed to remove share dir {:?}: {}", share_dir, e);
         }
+
+        // Last, so every other file of the instance always has an owner.
+        let _ = tokio::fs::remove_file(self.owner_path(instance_id)).await;
     }
 
     /// Instance ids of a deployment, read from disk: every instance keeps its
-    /// disk image until it is removed, whether its VM still runs or not.
-    async fn instance_ids(&self, deployment_id: &str) -> Vec<String> {
+    /// disk image until it is removed, whether its VM still runs or not. Only
+    /// the deployment's own (see [`Self::belongs_to`]).
+    async fn instance_ids(&self, deployment_id: &str, recorded: &[String]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for id in self.prefixed_instance_ids(deployment_id).await {
+            if self.belongs_to(&id, deployment_id, recorded).await {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Ids of the instances whose id carries the deployment's prefix, whoever
+    /// they belong to.
+    async fn prefixed_instance_ids(&self, deployment_id: &str) -> Vec<String> {
         let prefix = Self::deployment_prefix(deployment_id);
         let mut ids = Vec::new();
         let Ok(mut entries) = tokio::fs::read_dir(&self.config.socket_dir).await else {
@@ -1093,9 +1165,15 @@ enum VmState {
 #[async_trait]
 impl InstanceDriver for CloudHypervisorLifecycle {
     async fn observe(&self, deployment: &Deployment) -> Result<Observation, RuntimeError> {
-        let ids = self.instance_ids(&deployment.id).await;
-        self.exits
-            .retain_known(&Self::deployment_prefix(&deployment.id), &ids);
+        // How a VM ended is forgotten once its files are gone, and only then:
+        // an instance of another deployment sharing the prefix keeps its own.
+        self.exits.retain_known(
+            &Self::deployment_prefix(&deployment.id),
+            &self.prefixed_instance_ids(&deployment.id).await,
+        );
+        let ids = self
+            .instance_ids(&deployment.id, &deployment.instances)
+            .await;
 
         let mut observation = Observation::default();
         for instance_id in ids {
@@ -1133,6 +1211,8 @@ impl InstanceDriver for CloudHypervisorLifecycle {
             &deployment.id[..8.min(deployment.id.len())],
             tiny_id()
         );
+        self.claim(&instance_id, &deployment.id)
+            .map_err(RuntimeError::Io)?;
         match self
             .start_vm_process(&instance_id, deployment, resolved_mounts)
             .await
@@ -1167,14 +1247,16 @@ impl InstanceDriver for CloudHypervisorLifecycle {
     }
 
     async fn teardown(&self, deployment: &mut Deployment) -> Result<(), RuntimeError> {
-        for instance_id in self.instance_ids(&deployment.id).await {
+        let recorded = deployment.instances.clone();
+        for instance_id in self.instance_ids(&deployment.id, &recorded).await {
             if !self.stop_vm(&instance_id).await {
                 warn!("Failed to stop VM {} during deletion", instance_id);
             }
         }
-        self.cleanup_orphaned_artifacts(&deployment.id).await;
+        self.cleanup_orphaned_artifacts(&deployment.id, &recorded)
+            .await;
         // What survived a failed stop keeps the deployment for a later pass.
-        deployment.instances = self.instance_ids(&deployment.id).await;
+        deployment.instances = self.instance_ids(&deployment.id, &recorded).await;
         Ok(())
     }
 }
@@ -1798,6 +1880,10 @@ mod tests {
         std::fs::write(dir.join(name), b"").unwrap();
     }
 
+    fn own(dir: &Path, instance_id: &str, deployment_id: &str) {
+        std::fs::write(dir.join(format!("{instance_id}.owner")), deployment_id).unwrap();
+    }
+
     /// Instances are read from their disk image, or their socket alone, and a
     /// sibling deployment's files are not.
     #[tokio::test]
@@ -1806,11 +1892,62 @@ mod tests {
         touch(&dir, "ch-job1234--aaaa.raw");
         touch(&dir, "ch-job1234--aaaa.sock");
         touch(&dir, "ch-job1234--aaaa.console.log");
+        own(&dir, "ch-job1234--aaaa", "job1234-5678");
         touch(&dir, "ch-job1234--bbbb.sock");
+        own(&dir, "ch-job1234--bbbb", "job1234-5678");
         touch(&dir, "ch-other00-cccc.raw");
-        let mut ids = lc.instance_ids("job1234-5678").await;
+        own(&dir, "ch-other00-cccc", "other000-0000");
+        let mut ids = lc.instance_ids("job1234-5678", &[]).await;
         ids.sort();
         assert_eq!(ids, vec!["ch-job1234--aaaa", "ch-job1234--bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two deployments whose ids share their first 8 characters share the
+    /// prefix of their instance ids: each still finds only its own instances,
+    /// and a teardown of one leaves the other's files alone.
+    #[tokio::test]
+    async fn deployments_sharing_an_id_prefix_never_see_each_others_instances() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let (a, b) = ("abcdef12-aaaa", "abcdef12-bbbb");
+        touch(&dir, "ch-abcdef12-aaaa.raw");
+        touch(&dir, "ch-abcdef12-aaaa.sock");
+        own(&dir, "ch-abcdef12-aaaa", a);
+        touch(&dir, "ch-abcdef12-bbbb.raw");
+        touch(&dir, "ch-abcdef12-bbbb.console.log");
+        own(&dir, "ch-abcdef12-bbbb", b);
+
+        assert_eq!(lc.instance_ids(a, &[]).await, vec!["ch-abcdef12-aaaa"]);
+        assert_eq!(lc.instance_ids(b, &[]).await, vec!["ch-abcdef12-bbbb"]);
+        // Not connected to a VM: an unanswered socket is never asked.
+        assert!(lc.scan_instances(b, &[]).await.is_empty());
+
+        let mut deployment = job_deployment(DeploymentStatus::Deleted);
+        deployment.id = a.to_string();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert!(!dir.join("ch-abcdef12-aaaa.raw").exists());
+        assert!(dir.join("ch-abcdef12-bbbb.raw").exists());
+        assert!(dir.join("ch-abcdef12-bbbb.console.log").exists());
+        assert_eq!(lc.instance_ids(b, &[]).await, vec!["ch-abcdef12-bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An instance started before owner files belongs to the deployment that
+    /// recorded it, which then writes its owner file; no other deployment
+    /// takes it for its own.
+    #[tokio::test]
+    async fn an_instance_from_before_owner_files_goes_to_the_deployment_that_recorded_it() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-old1.raw");
+        let recorded = vec!["ch-abcdef12-old1".to_string()];
+
+        assert!(lc.instance_ids("abcdef12-bbbb", &[]).await.is_empty());
+        assert_eq!(lc.instance_ids("abcdef12-aaaa", &recorded).await, recorded);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ch-abcdef12-old1.owner")).unwrap(),
+            "abcdef12-aaaa"
+        );
+        assert!(lc.instance_ids("abcdef12-bbbb", &recorded).await.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1826,6 +1963,9 @@ mod tests {
         touch(&dir, "ch-job1234--lost.raw");
         touch(&dir, "ch-job1234--lost.sock");
         touch(&dir, "ch-job1234--gone.raw");
+        for id in ["done", "live", "lost", "gone"] {
+            own(&dir, &format!("ch-job1234--{id}"), "job1234-5678");
+        }
         lc.exits.watch("ch-job1234--done");
         lc.exits.record(
             "ch-job1234--done",
@@ -1865,7 +2005,9 @@ mod tests {
         let err = lc.start_instance(&mut deployment, &[]).await.unwrap_err();
         assert!(matches!(err, RuntimeError::FirmwareNotFound(_)));
         assert!(deployment.instances.is_empty());
-        assert!(lc.instance_ids(&deployment.id).await.is_empty());
+        assert!(lc.instance_ids(&deployment.id, &[]).await.is_empty());
+        // Its owner file goes with it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

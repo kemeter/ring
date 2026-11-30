@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ring uses rustls for HTTPS instead of the system's OpenSSL, and still trusts the system's certificate authorities. The binary no longer links `libssl`, so one built on a machine with a different OpenSSL version runs anywhere, and building it no longer needs the OpenSSL headers
 
 ### Security
+- Two Cloud Hypervisor deployments whose ids share their first 8 characters could see each other's VMs, across namespaces: one listed the other's instances, logs and metrics, and its teardown stopped the other's VM. Ring found a deployment's VMs by that prefix; each instance now records the full id of its deployment, and an instance started by an earlier version is claimed by the deployment that recorded it
 - Cloud Hypervisor disks are declared raw: left to autodetection, a QCOW2 image could make the VMM open a backing file anywhere on the host
 - A stored deployment from before the stricter checks could still carry a relative or control-character mount destination, or a namespace usable as a path: both are now checked when its volumes are resolved. Volume names valid before keep working
 - A Cloud Hypervisor VM with a volume made `GET /deployments` and the metrics endpoints hang until their 10 second timeout, for every user including admins: Ring mistook the VM's virtio-fs socket for its API socket and waited forever for an answer. Only API sockets are now taken for VMs, and calls to the Cloud Hypervisor API give up after 10 seconds for a query and 120 seconds for an action
