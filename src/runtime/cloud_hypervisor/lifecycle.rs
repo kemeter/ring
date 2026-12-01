@@ -1089,13 +1089,18 @@ impl CloudHypervisorLifecycle {
         // Vec; on early return its Drop kills any socat we already spawned.
         if let Some(net) = &net_alloc {
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
-            for p in &deployment.ports {
+            for (i, p) in deployment.ports.iter().enumerate() {
                 match port_forwarder::spawn_forwarder(
                     &net.guest_ip,
                     p.published,
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {
@@ -1173,12 +1178,8 @@ impl CloudHypervisorLifecycle {
             vm_exits::kill_vmm(pid).await;
         }
 
-        // Forwarders a crashed server spawned for this instance, which no
-        // guard kills: they would hold the published ports. Only on a slot it
-        // claimed, whose guest address no other instance has.
-        if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, false) {
-            port_forwarder::kill_forwarders_to(&net.guest_ip);
-        }
+        // Also kills the forwarders a crashed server spawned for this
+        // instance, which would hold the published ports.
         self.cleanup_instance_artifacts(instance_id).await;
         crate::hypervisor::net_slots::slots().release(instance_id);
 
@@ -1285,9 +1286,12 @@ impl CloudHypervisorLifecycle {
         if let Ok(mut map) = self.virtiofs_mounts.lock() {
             let _ = map.remove(instance_id);
         }
-        // Those a crashed server spawned, which no mount in the map owns.
-        virtiofs::kill_orphans(
-            &PathBuf::from(&self.config.socket_dir).join(format!("{instance_id}.virtiofs-")),
+        // The helpers a crashed server spawned (virtiofsd, socat), which no
+        // guard in the maps owns: only those it recorded.
+        crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
         );
         if let Ok(mut map) = self.port_forwarders.lock() {
             let _ = map.remove(instance_id);

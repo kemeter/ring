@@ -750,13 +750,18 @@ impl FirecrackerLifecycle {
         // Drop kills any socat already spawned on early return.
         if let Some(n) = &net_alloc {
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
-            for p in &deployment.ports {
+            for (i, p) in deployment.ports.iter().enumerate() {
                 match port_forwarder::spawn_forwarder(
                     &n.guest_ip,
                     p.published,
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {
@@ -1048,11 +1053,13 @@ impl FirecrackerLifecycle {
             }
         }
         // Forwarders a crashed server spawned for this instance, which no
-        // guard kills: they would hold the published ports. Only on a slot it
-        // claimed, whose guest address no other instance has.
-        if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, false) {
-            port_forwarder::kill_forwarders_to(&net.guest_ip);
-        }
+        // guard kills: they would hold the published ports. Only those it
+        // recorded.
+        crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
+        );
         crate::hypervisor::net_slots::slots().release(instance_id);
 
         let _ = std::fs::remove_file(&socket_path);
@@ -1291,17 +1298,26 @@ impl FirecrackerLifecycle {
             // new start is refused.
             let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
 
+            // A forwarder orphaned by an unclean exit of the previous
+            // ring-server is reparented to init and still holds the port;
+            // kill it first so the re-spawn below doesn't hit "address
+            // already in use". No-op when the old server SIGKILLed it or
+            // exited cleanly (Drop killed it).
+            crate::hypervisor::helper_process::kill_instance_helpers(
+                Path::new(&self.config.socket_dir),
+                &instance_id,
+                "forward-",
+            );
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
             let mut ok = true;
-            for p in &deployment.ports {
-                // A forwarder orphaned by an unclean exit of the previous
-                // ring-server is reparented to init and still holds the port;
-                // kill it first so the re-spawn below doesn't hit "address
-                // already in use". No-op when the old server SIGKILLed it or
-                // exited cleanly (Drop killed it).
-                port_forwarder::kill_orphan_forwarder(
-                    p.host_ip.as_deref(),
+            for (i, p) in deployment.ports.iter().enumerate() {
+                // One a Ring without helper records spawned: matched by its
+                // whole command line.
+                port_forwarder::kill_unrecorded_forwarder(
+                    &net.guest_ip,
                     p.published,
+                    p.target,
+                    p.host_ip.as_deref(),
                     p.protocol,
                 );
                 match port_forwarder::spawn_forwarder(
@@ -1310,6 +1326,11 @@ impl FirecrackerLifecycle {
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        &instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {

@@ -22,8 +22,10 @@
 //! rules; documented in ROADMAP.
 
 use crate::hypervisor::error::RuntimeError;
+use crate::hypervisor::helper_process;
 use crate::models::deployments::PortProtocol;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
@@ -56,11 +58,15 @@ pub(crate) struct PortForwarder {
     pub target_port: u16,
     /// Owned: dropping the forwarder kills the socat process.
     child: Child,
+    /// Where the process is recorded (see [`helper_process`]), for a server
+    /// that crashed before dropping the forwarder to find it.
+    record: PathBuf,
 }
 
 impl Drop for PortForwarder {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+        let _ = std::fs::remove_file(&self.record);
     }
 }
 
@@ -83,51 +89,67 @@ fn listen_arg(host_ip: &str, published_port: u16, protocol: PortProtocol) -> Str
     }
 }
 
-/// SIGKILL any `socat` whose command line carries this exact listen address.
-/// Used before re-spawning a forwarder when re-adopting an instance after a
-/// `ring-server` restart: a forwarder SIGKILLed along with the old server is
-/// gone, but one orphaned by an unclean exit is reparented to init and still
-/// holds the port — left alone, the re-spawn would hit `Address already in use`.
-/// Matching the full listen token (not just the port number) avoids killing an
-/// unrelated socat that merely mentions the same port elsewhere on its line.
-pub(crate) fn kill_orphan_forwarder(
-    host_ip: Option<&str>,
+/// The command line of a forwarder, `argv[0]` included: the one Ring spawns,
+/// and the only one [`kill_unrecorded_forwarder`] recognises.
+fn forwarder_argv(
+    guest_ip: &str,
     published_port: u16,
+    target_port: u16,
+    host_ip: &str,
     protocol: PortProtocol,
-) {
-    let needle = listen_arg(host_ip.unwrap_or(DEFAULT_HOST_IP), published_port, protocol);
-    kill_socat_where(|arg| arg == needle.as_bytes());
+) -> Vec<String> {
+    let proto = match protocol {
+        PortProtocol::Tcp => "TCP4",
+        PortProtocol::Udp => "UDP4",
+    };
+    vec![
+        "socat".to_string(),
+        "-d".to_string(),
+        "-d".to_string(),
+        listen_arg(host_ip, published_port, protocol),
+        format!("{}:{}:{}", proto, guest_ip, target_port),
+    ]
 }
 
-/// SIGKILL every `socat` with an argument `matches` accepts.
-fn kill_socat_where(matches: impl Fn(&[u8]) -> bool) {
+/// SIGKILL a forwarder a Ring without helper records left: a `socat` whose
+/// command line is exactly the one Ring builds for this port and guest. Used
+/// before re-spawning a forwarder when re-adopting an instance after a
+/// `ring-server` restart: one orphaned by an unclean exit is reparented to
+/// init and still holds the port, and the re-spawn would hit `Address already
+/// in use`. Forwarders spawned since are recorded, and killed by their record
+/// (see [`helper_process::kill_instance_helpers`]).
+pub(crate) fn kill_unrecorded_forwarder(
+    guest_ip: &str,
+    published_port: u16,
+    target_port: u16,
+    host_ip: Option<&str>,
+    protocol: PortProtocol,
+) {
+    let argv = forwarder_argv(
+        guest_ip,
+        published_port,
+        target_port,
+        host_ip.unwrap_or(DEFAULT_HOST_IP),
+        protocol,
+    );
+    let expected: Vec<u8> = argv.iter().flat_map(|arg| arg.bytes().chain([0])).collect();
+    let runs_it =
+        |pid: i32| std::fs::read(format!("/proc/{pid}/cmdline")).ok() == Some(expected.clone());
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
             continue;
         };
-        let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
-            continue;
-        };
-        // argv is NUL-separated; argv[0] must be socat and some arg must
-        // match.
-        let mut args = cmdline.split(|&b| b == 0);
-        let is_socat = args
-            .next()
-            .map(|a0| a0.ends_with(b"socat"))
-            .unwrap_or(false);
-        if !is_socat {
-            continue;
-        }
-        if args.any(&matches) {
-            // SAFETY: kill(2) with a pid we just read from /proc; ESRCH if it
-            // already exited is harmless.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
+        if runs_it(pid) {
+            // Checked again once the pid is pinned, so a pid reused since
+            // the scan is not killed.
+            helper_process::signal_if(pid, runs_it);
         }
     }
 }
@@ -138,12 +160,16 @@ fn kill_socat_where(matches: impl Fn(&[u8]) -> bool) {
 /// the listener to bind — if the port is taken, socat exits within
 /// milliseconds and the next connection attempt from the user surfaces the
 /// failure cleanly).
+///
+/// The process is recorded at `record` (see [`helper_process`]); a forwarder
+/// that cannot be recorded is killed, and the spawn fails.
 pub(crate) async fn spawn_forwarder(
     guest_ip: &str,
     published_port: u16,
     target_port: u16,
     host_ip: Option<&str>,
     protocol: PortProtocol,
+    record: &Path,
 ) -> Result<PortForwarder, RuntimeError> {
     let host_ip = host_ip.unwrap_or(DEFAULT_HOST_IP);
 
@@ -163,23 +189,16 @@ pub(crate) async fn spawn_forwarder(
     // The LISTEN address binds 0.0.0.0 by default; `bind=<ip>` scopes it to a
     // single interface. We only emit `bind=` for a non-default host_ip so the
     // common case stays byte-for-byte the prior command line.
-    let proto = match protocol {
-        PortProtocol::Tcp => "TCP4",
-        PortProtocol::Udp => "UDP4",
-    };
-    let listen = listen_arg(host_ip, published_port, protocol);
-    let connect = format!("{}:{}:{}", proto, guest_ip, target_port);
+    let argv = forwarder_argv(guest_ip, published_port, target_port, host_ip, protocol);
 
     // Owned by its guard from the spawn on: a start dropped during the wait
     // below kills it, instead of leaving it holding the port.
     let mut forwarder = PortForwarder {
         published_port,
         target_port,
-        child: Command::new("socat")
-            .arg("-d")
-            .arg("-d")
-            .arg(&listen)
-            .arg(&connect)
+        record: record.to_path_buf(),
+        child: Command::new(&argv[0])
+            .args(&argv[1..])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -190,6 +209,21 @@ pub(crate) async fn spawn_forwarder(
                 ))
             })?,
     };
+
+    let recorded = match forwarder.child.id() {
+        Some(pid) => helper_process::record(record, pid),
+        None => Err(std::io::Error::other("socat exited at once")),
+    };
+    recorded.map_err(|e| {
+        RuntimeError::Other(format!(
+            "cannot record the socat for {}->{}:{} at {}: {}",
+            published_port,
+            guest_ip,
+            target_port,
+            record.display(),
+            e
+        ))
+    })?;
 
     // socat logs every connection: its stderr has to be read, or the pipe
     // fills and socat blocks on its next write.
@@ -205,18 +239,6 @@ pub(crate) async fn spawn_forwarder(
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     Ok(forwarder)
-}
-
-/// SIGKILL every `socat` forwarding to `guest_ip`, whatever its port: the
-/// forwarders of an instance a crashed server spawned, which no guard kills.
-/// A guest address is the instance's own while it holds its network slot.
-pub(crate) fn kill_forwarders_to(guest_ip: &str) {
-    let targets = [format!("TCP4:{guest_ip}:"), format!("UDP4:{guest_ip}:")];
-    kill_socat_where(|arg| {
-        targets
-            .iter()
-            .any(|target| arg.starts_with(target.as_bytes()))
-    });
 }
 
 #[cfg(test)]
@@ -254,45 +276,103 @@ mod tests {
         );
     }
 
-    /// A process that shows as `socat <args>` in /proc and sleeps.
-    fn fake_socat(args: &[&str]) -> std::process::Child {
-        use std::os::unix::process::CommandExt as _;
-        std::process::Command::new("bash")
-            .arg0("socat")
-            .arg("-c")
-            .arg("sleep 30; true")
-            .args(args)
+    /// A socat with exactly the command line Ring builds, listening on
+    /// `port` and forwarding to a documentation address (TEST-NET-1), spawned
+    /// outside any guard, as a crashed server leaves it.
+    fn unguarded_socat(guest_ip: &str, port: u16) -> std::process::Child {
+        let argv = forwarder_argv(guest_ip, port, 80, DEFAULT_HOST_IP, PortProtocol::Tcp);
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stderr(Stdio::null())
             .spawn()
             .unwrap()
     }
 
-    /// The forwarders a crashed server left for one guest go, and only them.
+    /// A forwarder left by a Ring without records is killed only when its
+    /// whole command line is the one Ring builds for that port and guest: not
+    /// a socat to the same guest on another port, nor one listening on the
+    /// same port for another guest.
     #[test]
-    fn the_forwarders_of_one_guest_are_killed_and_no_other() {
-        let mut theirs = fake_socat(&["TCP4-LISTEN:1,reuseaddr,fork", "TCP4:192.0.2.77:80"]);
-        let mut udp = fake_socat(&["UDP4-LISTEN:1,reuseaddr,fork", "UDP4:192.0.2.77:53"]);
-        let mut other = fake_socat(&["TCP4-LISTEN:2,reuseaddr,fork", "TCP4:192.0.2.7:80"]);
-
-        kill_forwarders_to("192.0.2.77");
-
+    fn an_unrecorded_forwarder_is_matched_by_its_whole_command_line() {
+        if socat_or_skip("an_unrecorded_forwarder_is_matched_by_its_whole_command_line") {
+            return;
+        }
         use std::os::unix::process::ExitStatusExt as _;
+        let (theirs_port, other_port) = (pick_free_port(), pick_free_port());
+        let mut theirs = unguarded_socat("192.0.2.77", theirs_port);
+        let mut same_guest = unguarded_socat("192.0.2.77", other_port);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // The listen address of `same_guest`, for another guest.
+        kill_unrecorded_forwarder("192.0.2.78", other_port, 80, None, PortProtocol::Tcp);
+        kill_unrecorded_forwarder("192.0.2.77", theirs_port, 80, None, PortProtocol::Tcp);
+
         assert_eq!(theirs.wait().unwrap().signal(), Some(libc::SIGKILL));
-        assert_eq!(udp.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(
-            other.try_wait().unwrap().is_none(),
-            "another guest's forwarder died"
+            same_guest.try_wait().unwrap().is_none(),
+            "a socat Ring did not build died"
         );
-        other.kill().unwrap();
-        other.wait().unwrap();
+        same_guest.kill().unwrap();
+        same_guest.wait().unwrap();
     }
 
-    #[test]
-    fn kill_orphan_forwarder_no_match_is_noop() {
-        // A port no socat listens on must not error or kill anything. We can't
-        // assert "nothing died" cheaply, but the call must return cleanly on a
-        // host with no matching forwarder (the re-adoption fast path).
-        let port = pick_free_port();
-        kill_orphan_forwarder(None, port, PortProtocol::Tcp);
+    /// The forwarder of a server that crashed (its guard never dropped) is
+    /// found by its record.
+    #[tokio::test]
+    async fn a_recorded_forwarder_outlives_no_crash() {
+        if socat_or_skip("a_recorded_forwarder_outlives_no_crash") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ring-forwarders-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = helper_process::record_path(&dir, "vm-1", "forward-0");
+        // A free port can be taken by a parallel test before socat binds it.
+        let mut spawned = None;
+        for _ in 0..10 {
+            if let Ok(fw) = spawn_forwarder(
+                "192.0.2.77",
+                pick_free_port(),
+                80,
+                Some("127.0.0.1"),
+                PortProtocol::Tcp,
+                &record,
+            )
+            .await
+            {
+                spawned = Some(fw);
+                break;
+            }
+        }
+        let fw = spawned.expect("no free port to forward");
+        let pid: i32 = std::fs::read_to_string(&record)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::mem::forget(fw);
+
+        helper_process::kill_instance_helpers(&dir, "vm-1", "forward-");
+
+        let mut gone = false;
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            if stat.is_empty() || state.starts_with('Z') {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(gone, "the recorded forwarder survived");
+        assert!(!record.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A record path of its own, which the forwarder removes when dropped.
+    fn scratch_record() -> PathBuf {
+        std::env::temp_dir().join(format!("ring-forwarder-{}.helper", uuid::Uuid::new_v4()))
     }
 
     /// Bind a random ephemeral port and immediately release it so we can
@@ -315,8 +395,15 @@ mod tests {
         let mut last_error = None;
         for _ in 0..10 {
             let host_port = pick_free_port();
-            match spawn_forwarder(guest_ip, host_port, target_port, host_ip, PortProtocol::Tcp)
-                .await
+            match spawn_forwarder(
+                guest_ip,
+                host_port,
+                target_port,
+                host_ip,
+                PortProtocol::Tcp,
+                &scratch_record(),
+            )
+            .await
             {
                 Ok(fw) => return (fw, host_port),
                 Err(e) => last_error = Some(e),
@@ -386,9 +473,16 @@ mod tests {
         // regression that only surfaces in environments where socat exists.
         let (_holder, host_port) = hold_free_port("0.0.0.0");
 
-        let err = spawn_forwarder("10.0.0.1", host_port, 5432, None, PortProtocol::Tcp)
-            .await
-            .expect_err("spawn_forwarder should refuse a bound port");
+        let err = spawn_forwarder(
+            "10.0.0.1",
+            host_port,
+            5432,
+            None,
+            PortProtocol::Tcp,
+            &scratch_record(),
+        )
+        .await
+        .expect_err("spawn_forwarder should refuse a bound port");
 
         match err {
             RuntimeError::PortAlreadyInUse(p) => assert_eq!(p, host_port),
