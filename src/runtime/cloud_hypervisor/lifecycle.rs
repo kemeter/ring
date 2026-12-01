@@ -996,13 +996,20 @@ impl CloudHypervisorLifecycle {
 
         if socket.exists() {
             let client = CloudHypervisorClient::new(socket_str);
+            // Bounded: a VMM that never answers would hold the stop past the
+            // pass's timeout, every pass, and never reach the kill below.
+            let timeout = crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT;
 
-            if let Err(e) = client.shutdown_vm().await {
-                warn!("Failed to shutdown VM {}: {}", instance_id, e);
+            match tokio::time::timeout(timeout, client.shutdown_vm()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Failed to shutdown VM {}: {}", instance_id, e),
+                Err(_) => warn!("VM {} did not answer its shutdown request", instance_id),
             }
 
-            if let Err(e) = client.delete_vm().await {
-                warn!("Failed to delete VM {}: {}", instance_id, e);
+            match tokio::time::timeout(timeout, client.delete_vm()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Failed to delete VM {}: {}", instance_id, e),
+                Err(_) => warn!("VM {} did not answer its delete request", instance_id),
             }
 
             if let Err(e) = tokio::fs::remove_file(&socket).await {
@@ -1022,6 +1029,12 @@ impl CloudHypervisorLifecycle {
             vm_exits::kill_vmm(pid).await;
         }
 
+        // Forwarders a crashed server spawned for this instance, which no
+        // guard kills: they would hold the published ports. Only on a slot it
+        // claimed, whose guest address no other instance has.
+        if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, false) {
+            port_forwarder::kill_forwarders_to(&net.guest_ip);
+        }
         self.cleanup_instance_artifacts(instance_id).await;
         crate::hypervisor::net_slots::slots().release(instance_id);
 
@@ -1119,6 +1132,10 @@ impl CloudHypervisorLifecycle {
         if let Ok(mut map) = self.virtiofs_mounts.lock() {
             let _ = map.remove(instance_id);
         }
+        // Those a crashed server spawned, which no mount in the map owns.
+        virtiofs::kill_orphans(
+            &PathBuf::from(&self.config.socket_dir).join(format!("{instance_id}.virtiofs-")),
+        );
         if let Ok(mut map) = self.port_forwarders.lock() {
             let _ = map.remove(instance_id);
         }
@@ -1307,11 +1324,20 @@ impl InstanceDriver for CloudHypervisorLifecycle {
             .start_vm_process(&instance_id, deployment, resolved_mounts)
             .await
         {
-            Ok(()) => {
-                start.succeeded();
-                deployment.instances.push(instance_id);
-                Ok(())
-            }
+            Ok(()) => match start.succeeded() {
+                Ok(()) => {
+                    deployment.instances.push(instance_id);
+                    Ok(())
+                }
+                // The marker stays: the next pass would stop the VM as an
+                // abandoned start. Stopped now, and reported as failed.
+                Err(e) => {
+                    self.stop_vm(&instance_id).await;
+                    Err(RuntimeError::VmStartFailed(format!(
+                        "{instance_id} booted, but its start marker could not be removed: {e}"
+                    )))
+                }
+            },
             Err(e) => {
                 // Whatever the failed start left behind (disk copy, socket)
                 // would otherwise be reported as an instance that ended.
@@ -2050,6 +2076,32 @@ mod tests {
         assert!(dir.join("ch-abcdef12-bbbb.raw").exists());
         assert!(dir.join("ch-abcdef12-bbbb.console.log").exists());
         assert_eq!(lc.instance_ids(b).await.unwrap(), vec!["ch-abcdef12-bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM whose API accepts a request and never answers: the stop gives up
+    /// on the shutdown and delete requests in bounded time.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_forever_on_a_silent_api() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let socket = lc.socket_path("ch-abcdef12-silent");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let stopped = tokio::time::timeout(
+            crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT * 2
+                + std::time::Duration::from_secs(5),
+            lc.stop_vm("ch-abcdef12-silent"),
+        )
+        .await;
+        held.abort();
+        assert!(stopped.is_ok(), "the stop hung on the silent API");
+        assert!(!socket.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

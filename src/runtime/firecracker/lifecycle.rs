@@ -993,10 +993,17 @@ impl FirecrackerLifecycle {
         // Drop the port-forwarders first so nothing still routes to the guest.
         self.port_forwarders.lock().unwrap().remove(instance_id);
 
-        // Best-effort graceful shutdown if the socket is still live.
+        // Best-effort graceful shutdown if the socket is still live. Bounded:
+        // a VMM that accepts the request and never answers would otherwise
+        // hold the stop past the pass's timeout, every pass, and never reach
+        // the kill below.
         if Path::new(&socket_path).exists() {
             let client = FirecrackerClient::new(&socket_path);
-            let _ = client.send_ctrl_alt_del().await;
+            let _ = tokio::time::timeout(
+                crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT,
+                client.send_ctrl_alt_del(),
+            )
+            .await;
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         }
 
@@ -1020,17 +1027,28 @@ impl FirecrackerLifecycle {
         }
 
         // Delete the host tap. For instances we booted it's in `taps` and its
-        // Drop runs TapDevice::delete. After a restart the map is empty, so
-        // look the tap up from the instance's network slot, which is kept on
-        // disk (see `net_slots`), and delete it directly, otherwise the
-        // interface leaks on the host. The VM process is already dead (kill_pid waited), so the tap's
-        // backend is free. Harmless if the instance never had a tap: delete just
-        // fails to re-attach and no-ops.
+        // Drop runs TapDevice::delete. After a restart, or for a start that
+        // failed or was cut short, the map holds none: the tap is found from
+        // the slot the instance claimed, kept on disk (see `net_slots`), and
+        // deleted directly, otherwise the interface leaks on the host. Only a
+        // slot the instance provably holds: a start that failed before its
+        // claim has no tap, and the slot its id hashes to may be another
+        // VM's, live. The VM process is already dead (kill_pid waited), so
+        // the tap's backend is free.
         if self.taps.lock().unwrap().remove(instance_id).is_none() {
-            let name = crate::hypervisor::net_slots::slots()
-                .lookup(instance_id)
-                .tap_name;
-            TapDevice::adopt(&name).delete();
+            let legacy = !crate::hypervisor::starts::Starts::marked(
+                Path::new(&self.config.socket_dir),
+                instance_id,
+            );
+            if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, legacy) {
+                TapDevice::adopt(&net.tap_name).delete();
+            }
+        }
+        // Forwarders a crashed server spawned for this instance, which no
+        // guard kills: they would hold the published ports. Only on a slot it
+        // claimed, whose guest address no other instance has.
+        if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, false) {
+            port_forwarder::kill_forwarders_to(&net.guest_ip);
         }
         crate::hypervisor::net_slots::slots().release(instance_id);
 
@@ -1142,11 +1160,23 @@ impl FirecrackerLifecycle {
     /// Instances of a deployment that are alive on disk (socket present) but
     /// absent from our PID map — i.e. inherited from a previous `ring-server`.
     /// These are the ones whose in-process networking state was lost on restart.
+    /// An unfinished start is no instance: it is not re-adopted, and the
+    /// next observation removes it if it was abandoned.
     fn orphan_instances(&self, deployment_id: &str) -> Vec<String> {
         let pids = self.pids.lock().unwrap();
-        self.scan_instances(deployment_id)
+        self.started_instances(deployment_id)
             .into_iter()
             .filter(|id| !pids.contains_key(id))
+            .collect()
+    }
+
+    /// [`Self::scan_instances`] without the starts not finished yet, under way
+    /// or abandoned: their VMM has its socket before any guest boots.
+    fn started_instances(&self, deployment_id: &str) -> Vec<String> {
+        let socket_dir = Path::new(&self.config.socket_dir);
+        self.scan_instances(deployment_id)
+            .into_iter()
+            .filter(|id| !crate::hypervisor::starts::Starts::marked(socket_dir, id))
             .collect()
     }
 
@@ -1733,11 +1763,20 @@ impl InstanceDriver for FirecrackerLifecycle {
             .start_vm(&instance_id, deployment, resolved_mounts)
             .await
         {
-            Ok(()) => {
-                start.succeeded();
-                deployment.instances.push(instance_id);
-                Ok(())
-            }
+            Ok(()) => match start.succeeded() {
+                Ok(()) => {
+                    deployment.instances.push(instance_id);
+                    Ok(())
+                }
+                // The marker stays: the next pass would stop the VM as an
+                // abandoned start. Stopped now, and reported as failed.
+                Err(e) => {
+                    self.stop_vm(&instance_id).await;
+                    Err(RuntimeError::VmStartFailed(format!(
+                        "{instance_id} booted, but its start marker could not be removed: {e}"
+                    )))
+                }
+            },
             Err(e) => {
                 // Whatever the failed start spawned or wrote would otherwise
                 // be reported as an instance.
@@ -1787,7 +1826,7 @@ impl InstanceDriver for FirecrackerLifecycle {
 #[async_trait]
 impl RuntimeLifecycle for FirecrackerLifecycle {
     async fn list_instances(&self, deployment_id: String, status: &str) -> Vec<String> {
-        let ids = self.scan_instances(&deployment_id);
+        let ids = self.started_instances(&deployment_id);
         match fc_liveness_for_status(status) {
             // "all" — every instance with a socket on disk, alive or not.
             FcFilter::Any => ids,
@@ -2523,6 +2562,48 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM has its socket before any guest boots: an unfinished start is
+    /// neither listed nor re-adopted as an instance.
+    #[tokio::test]
+    async fn an_unfinished_start_is_not_listed_nor_re_adopted() {
+        let (lc, dir) = lifecycle_with_scratch_dir("unfinished-list");
+        for f in ["dep-1-done.sock", "dep-1-cut.sock", "dep-1-cut.starting"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        assert_eq!(
+            lc.list_instances("dep-1".to_string(), "all").await,
+            ["dep-1-done"]
+        );
+        assert_eq!(lc.orphan_instances("dep-1"), ["dep-1-done"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM whose API accepts a request and never answers: the stop gives up
+    /// on the graceful shutdown in bounded time and goes on with the rest.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_forever_on_a_silent_api() {
+        let (lc, dir) = lifecycle_with_scratch_dir("silent-api");
+        let socket = lc.socket_path("dep-1-silent");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let stopped = tokio::time::timeout(
+            crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT
+                + std::time::Duration::from_secs(5),
+            lc.stop_vm("dep-1-silent"),
+        )
+        .await;
+        held.abort();
+        assert!(stopped.is_ok(), "the stop hung on the silent API");
+        assert!(!Path::new(&socket).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

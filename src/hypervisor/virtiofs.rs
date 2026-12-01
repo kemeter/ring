@@ -140,43 +140,74 @@ pub(crate) async fn spawn_virtiofsd(
         command.arg("--cache").arg("never");
     }
 
-    let mut child = command.spawn().map_err(|e| {
-        RuntimeError::Other(format!(
-            "failed to spawn virtiofsd at {:?}: {}",
-            binary_path, e
-        ))
-    })?;
-
-    // Read its stderr, or a full pipe blocks virtiofsd on its next log line.
-    crate::hypervisor::child_output::drain_stderr(&mut child, format!("virtiofsd {}", tag));
-
-    // Wait for the socket to appear (virtiofsd creates it once it's ready).
-    for _ in 0..50 {
-        if socket_path.exists() {
-            return Ok(VirtiofsMount {
-                tag: tag.to_string(),
-                socket_path: socket_path.to_path_buf(),
-                destination: destination.to_string(),
-                read_only,
-                child,
-            });
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
-
-    // Socket never appeared: the daemon either died or hung. Kill it and
-    // surface what we can from stderr.
+    // Owned by its guard from the spawn on: a start dropped during the wait
+    // below kills it.
     let mut mount = VirtiofsMount {
         tag: tag.to_string(),
         socket_path: socket_path.to_path_buf(),
         destination: destination.to_string(),
         read_only,
-        child,
+        child: command.spawn().map_err(|e| {
+            RuntimeError::Other(format!(
+                "failed to spawn virtiofsd at {:?}: {}",
+                binary_path, e
+            ))
+        })?,
     };
-    let _ = mount.child.start_kill();
+
+    // Read its stderr, or a full pipe blocks virtiofsd on its next log line.
+    crate::hypervisor::child_output::drain_stderr(&mut mount.child, format!("virtiofsd {}", tag));
+
+    // Wait for the socket to appear (virtiofsd creates it once it's ready).
+    for _ in 0..50 {
+        if socket_path.exists() {
+            return Ok(mount);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+
+    // Socket never appeared: the daemon either died or hung. Dropping the
+    // mount kills it.
     Err(RuntimeError::Other(
         "virtiofsd did not create its socket within 5s".to_string(),
     ))
+}
+
+/// SIGKILL every virtiofsd serving a socket whose path starts with
+/// `socket_prefix`, such as `<socket_dir>/<instance>.virtiofs-`: those a
+/// crashed server spawned for an instance, which no guard kills. One whose
+/// VMM never connected would otherwise wait forever.
+pub(crate) fn kill_orphans(socket_prefix: &Path) {
+    let prefix = socket_prefix.as_os_str().as_encoded_bytes();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+        if !args.first().is_some_and(|a0| a0.ends_with(b"virtiofsd")) {
+            continue;
+        }
+        let serves = args
+            .windows(2)
+            .any(|pair| pair[0] == b"--socket-path" && pair[1].starts_with(prefix));
+        if serves {
+            // SAFETY: kill(2) with a pid just read from /proc; ESRCH if it
+            // already exited is harmless.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +225,97 @@ mod tests {
     /// A `tokio::sync::Mutex` (not `std`) so the async tests can keep the guard
     /// held across their `.await` points without tripping `await_holding_lock`.
     static ENV_GUARD: Mutex<()> = Mutex::const_new(());
+
+    /// A start dropped while virtiofsd has not created its socket yet kills
+    /// it: its guard exists from the spawn on.
+    #[tokio::test]
+    async fn a_spawn_cut_short_kills_the_daemon() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch_dir("cut-spawn");
+        let pid_file = dir.join("pid");
+        let binary = dir.join("virtiofsd");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            spawn_virtiofsd(
+                &binary,
+                &shared,
+                &dir.join("vm.virtiofs-0.sock"),
+                "tag",
+                "/data",
+                false,
+                false,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the spawn was meant to be cut short");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.is_empty()
+                || stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(gone, "virtiofsd outlived the start that spawned it");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The virtiofsd a crashed server left for one instance go, and only
+    /// them.
+    #[test]
+    fn the_orphans_of_one_instance_are_killed_and_no_other() {
+        use std::os::unix::process::CommandExt as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = scratch_dir("orphans");
+        let fake = |socket: &str| {
+            std::process::Command::new("bash")
+                .arg0("/usr/libexec/virtiofsd")
+                .arg("-c")
+                .arg("sleep 30; true")
+                .arg("--socket-path")
+                .arg(dir.join(socket))
+                .spawn()
+                .unwrap()
+        };
+        let mut theirs = fake("vm-1.virtiofs-0.sock");
+        let mut other = fake("vm-10.virtiofs-0.sock");
+
+        kill_orphans(&dir.join("vm-1.virtiofs-"));
+
+        assert_eq!(theirs.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another instance's virtiofsd died"
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn locate_respects_env_override() {

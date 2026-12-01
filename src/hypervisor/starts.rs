@@ -64,6 +64,12 @@ impl Starts {
         Self::marker(dir, instance_id).exists() && !self.under_way(instance_id)
     }
 
+    /// Whether `instance_id` has a start marker: its start is under way, was
+    /// abandoned, or failed and its files are being removed.
+    pub(crate) fn marked(dir: &Path, instance_id: &str) -> bool {
+        Self::marker(dir, instance_id).exists()
+    }
+
     /// Remove the marker of `instance_id`, with the rest of its files.
     pub(crate) fn remove_marker(dir: &Path, instance_id: &str) {
         let _ = std::fs::remove_file(Self::marker(dir, instance_id));
@@ -79,9 +85,15 @@ pub(crate) struct StartGuard {
 }
 
 impl StartGuard {
-    /// The instance is up: it is no longer a start.
-    pub(crate) fn succeeded(self) {
-        let _ = std::fs::remove_file(&self.marker);
+    /// The instance is up: it is no longer a start. Fails when the marker
+    /// stays: the next pass would take the instance for an abandoned start
+    /// and stop it, so the caller stops it now and reports the start failed.
+    pub(crate) fn succeeded(self) -> std::io::Result<()> {
+        match std::fs::remove_file(&self.marker) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -109,7 +121,7 @@ mod tests {
         let guard = starts.begin(&dir, "vm-1").unwrap();
         assert!(starts.under_way("vm-1"));
         assert!(!starts.abandoned(&dir, "vm-1"));
-        guard.succeeded();
+        guard.succeeded().unwrap();
         assert!(!starts.under_way("vm-1"));
         assert!(!starts.abandoned(&dir, "vm-1"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -124,6 +136,19 @@ mod tests {
         assert!(starts.abandoned(&dir, "vm-1"));
         Starts::remove_marker(&dir, "vm-1");
         assert!(!starts.abandoned(&dir, "vm-1"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A marker that cannot be removed is a failed transition, not a success
+    /// the next pass would take for an abandoned start.
+    #[test]
+    fn a_success_whose_marker_stays_is_an_error() {
+        let (starts, dir) = (Starts::default(), dir());
+        let guard = starts.begin(&dir, "vm-1").unwrap();
+        // A non-empty directory in place of the marker: unlink fails.
+        std::fs::remove_file(Starts::marker(&dir, "vm-1")).unwrap();
+        std::fs::create_dir_all(Starts::marker(&dir, "vm-1").join("x")).unwrap();
+        assert!(guard.succeeded().is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

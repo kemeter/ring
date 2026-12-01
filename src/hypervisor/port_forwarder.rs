@@ -96,6 +96,11 @@ pub(crate) fn kill_orphan_forwarder(
     protocol: PortProtocol,
 ) {
     let needle = listen_arg(host_ip.unwrap_or(DEFAULT_HOST_IP), published_port, protocol);
+    kill_socat_where(|arg| arg == needle.as_bytes());
+}
+
+/// SIGKILL every `socat` with an argument `matches` accepts.
+fn kill_socat_where(matches: impl Fn(&[u8]) -> bool) {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -107,8 +112,8 @@ pub(crate) fn kill_orphan_forwarder(
         let Ok(cmdline) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
             continue;
         };
-        // argv is NUL-separated; argv[0] must be socat and some arg must equal
-        // the listen token exactly.
+        // argv is NUL-separated; argv[0] must be socat and some arg must
+        // match.
         let mut args = cmdline.split(|&b| b == 0);
         let is_socat = args
             .next()
@@ -117,7 +122,7 @@ pub(crate) fn kill_orphan_forwarder(
         if !is_socat {
             continue;
         }
-        if args.any(|arg| arg == needle.as_bytes()) {
+        if args.any(&matches) {
             // SAFETY: kill(2) with a pid we just read from /proc; ESRCH if it
             // already exited is harmless.
             unsafe {
@@ -165,25 +170,31 @@ pub(crate) async fn spawn_forwarder(
     let listen = listen_arg(host_ip, published_port, protocol);
     let connect = format!("{}:{}:{}", proto, guest_ip, target_port);
 
-    let mut child = Command::new("socat")
-        .arg("-d")
-        .arg("-d")
-        .arg(&listen)
-        .arg(&connect)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            RuntimeError::Other(format!(
-                "failed to spawn socat for {}->{}:{}: {} (install socat?)",
-                published_port, guest_ip, target_port, e
-            ))
-        })?;
+    // Owned by its guard from the spawn on: a start dropped during the wait
+    // below kills it, instead of leaving it holding the port.
+    let mut forwarder = PortForwarder {
+        published_port,
+        target_port,
+        child: Command::new("socat")
+            .arg("-d")
+            .arg("-d")
+            .arg(&listen)
+            .arg(&connect)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                RuntimeError::Other(format!(
+                    "failed to spawn socat for {}->{}:{}: {} (install socat?)",
+                    published_port, guest_ip, target_port, e
+                ))
+            })?,
+    };
 
     // socat logs every connection: its stderr has to be read, or the pipe
     // fills and socat blocks on its next write.
     crate::hypervisor::child_output::drain_stderr(
-        &mut child,
+        &mut forwarder.child,
         format!("socat {}->{}:{}", published_port, guest_ip, target_port),
     );
 
@@ -193,11 +204,19 @@ pub(crate) async fn spawn_forwarder(
     // race with whoever else is listening.
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    Ok(PortForwarder {
-        published_port,
-        target_port,
-        child,
-    })
+    Ok(forwarder)
+}
+
+/// SIGKILL every `socat` forwarding to `guest_ip`, whatever its port: the
+/// forwarders of an instance a crashed server spawned, which no guard kills.
+/// A guest address is the instance's own while it holds its network slot.
+pub(crate) fn kill_forwarders_to(guest_ip: &str) {
+    let targets = [format!("TCP4:{guest_ip}:"), format!("UDP4:{guest_ip}:")];
+    kill_socat_where(|arg| {
+        targets
+            .iter()
+            .any(|target| arg.starts_with(target.as_bytes()))
+    });
 }
 
 #[cfg(test)]
@@ -233,6 +252,38 @@ mod tests {
             listen_arg("127.0.0.1", 53, PortProtocol::Udp),
             "UDP4-LISTEN:53,reuseaddr,fork,bind=127.0.0.1"
         );
+    }
+
+    /// A process that shows as `socat <args>` in /proc and sleeps.
+    fn fake_socat(args: &[&str]) -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+        std::process::Command::new("bash")
+            .arg0("socat")
+            .arg("-c")
+            .arg("sleep 30; true")
+            .args(args)
+            .spawn()
+            .unwrap()
+    }
+
+    /// The forwarders a crashed server left for one guest go, and only them.
+    #[test]
+    fn the_forwarders_of_one_guest_are_killed_and_no_other() {
+        let mut theirs = fake_socat(&["TCP4-LISTEN:1,reuseaddr,fork", "TCP4:192.0.2.77:80"]);
+        let mut udp = fake_socat(&["UDP4-LISTEN:1,reuseaddr,fork", "UDP4:192.0.2.77:53"]);
+        let mut other = fake_socat(&["TCP4-LISTEN:2,reuseaddr,fork", "TCP4:192.0.2.7:80"]);
+
+        kill_forwarders_to("192.0.2.77");
+
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(theirs.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(udp.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "another guest's forwarder died"
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

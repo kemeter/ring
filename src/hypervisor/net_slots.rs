@@ -90,6 +90,31 @@ impl NetSlots {
         InstanceNet::for_slot(slot, instance_id)
     }
 
+    /// The network `instance_id` holds, for a teardown that no longer holds
+    /// it in memory: the slot it claimed, as long as that slot's claim still
+    /// names it. A tap and a guest address are the slot's, and a slot another
+    /// instance holds has that instance's, live.
+    ///
+    /// Without a claim, `legacy` says whether the instance can be one booted
+    /// by a Ring without claims, which used the slot its id hashes to: its
+    /// network is then that slot's, unless an instance holds a claim on it.
+    /// An instance whose start Ring marked (see `starts`) claims before it
+    /// creates anything on its network: without a claim, it has none.
+    pub(crate) fn owned(&self, instance_id: &str, legacy: bool) -> Option<InstanceNet> {
+        let slot = match self.claimed_slot(instance_id) {
+            Some(slot) => {
+                let owner = std::fs::read_to_string(self.slot_path(slot)).ok()?;
+                (owner == instance_id).then_some(slot)?
+            }
+            None if legacy => {
+                let slot = preferred_slot(instance_id);
+                (!self.slot_path(slot).exists()).then_some(slot)?
+            }
+            None => return None,
+        };
+        Some(InstanceNet::for_slot(slot, instance_id))
+    }
+
     /// Claim a free slot for `instance_id` and return its network. Claiming
     /// again returns the slot it already holds.
     pub(crate) fn claim(&self, instance_id: &str) -> std::io::Result<InstanceNet> {
@@ -186,6 +211,34 @@ mod tests {
             }
         }
         unreachable!()
+    }
+
+    /// A failed start that never claimed a slot must not delete the tap of
+    /// the slot its id hashes to: another instance may hold it.
+    #[test]
+    fn only_a_tap_whose_slot_the_instance_holds_is_its_to_delete() {
+        let (slots, dir) = allocator("owned");
+        let (a, b) = colliding_ids();
+        let net_a = slots.claim(&a).unwrap();
+        assert_eq!(
+            slots.owned(&a, false).map(|n| n.tap_name),
+            Some(net_a.tap_name.clone())
+        );
+        // `b` hashes to the slot `a` holds, and never claimed one.
+        assert_eq!(slots.owned(&b, false).map(|n| n.tap_name), None);
+        assert_eq!(slots.owned(&b, true).map(|n| n.tap_name), None);
+        // A claim taken over by another instance is no longer its own.
+        std::fs::write(slots.slot_path(preferred_slot(&a)), &b).unwrap();
+        assert_eq!(slots.owned(&a, false).map(|n| n.tap_name), None);
+        // An instance from before claims keeps its hashed slot's tap while
+        // no one claimed that slot.
+        let lone = "lone-instance";
+        assert_eq!(slots.owned(lone, false).map(|n| n.tap_name), None);
+        assert_eq!(
+            slots.owned(lone, true).map(|n| n.tap_name),
+            Some(InstanceNet::for_instance(lone).tap_name)
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
