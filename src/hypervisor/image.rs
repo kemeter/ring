@@ -130,31 +130,31 @@ impl VmImage {
     pub(crate) async fn copy_to(&self, destination: &Path) -> Result<(), RuntimeError> {
         let source = self.file.try_clone().map_err(RuntimeError::Io)?;
         let partial = partial_path(destination);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(CopyState::default());
         /// While armed, stops the worker when the copy is dropped, and
-        /// removes what it wrote so far: the worker removes what it writes
-        /// after that.
+        /// removes the partial file if the worker created it: a queued worker
+        /// has not, and the file at that name may be another copy's.
         struct CancelOnDrop {
-            cancelled: Arc<AtomicBool>,
+            state: Arc<CopyState>,
             partial: PathBuf,
             armed: bool,
         }
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
-                if self.armed && !self.cancelled.swap(true, Ordering::SeqCst) {
-                    let _ = std::fs::remove_file(&self.partial);
+                if self.armed {
+                    self.state.cancel(&self.partial);
                 }
             }
         }
         let mut cancel = CancelOnDrop {
-            cancelled: Arc::clone(&cancelled),
+            state: Arc::clone(&state),
             partial: partial.clone(),
             armed: true,
         };
 
         let worker_partial = partial.clone();
         let copied =
-            tokio::task::spawn_blocking(move || sparse_copy(&source, &worker_partial, &cancelled))
+            tokio::task::spawn_blocking(move || sparse_copy(&source, &worker_partial, &state))
                 .await;
         // The worker is done: it removed what it created if it failed, and a
         // partial file it completed is this future's until it is linked.
@@ -175,6 +175,42 @@ impl VmImage {
     }
 }
 
+/// Shared by a copy's future and its worker, so that the partial file is
+/// removed once, by whichever gives up first, and only once this copy created
+/// it.
+#[derive(Default)]
+struct CopyState {
+    cancelled: AtomicBool,
+    /// Whether the partial file exists and is this copy's: set by the worker
+    /// as it creates it, cleared by whoever removes it. While it is set,
+    /// nobody else can create a file at that name.
+    created: std::sync::Mutex<bool>,
+}
+
+impl CopyState {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn created(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.created.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop the worker, and remove the partial file if this copy created it.
+    fn cancel(&self, partial: &Path) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.remove_created(partial);
+    }
+
+    fn remove_created(&self, partial: &Path) {
+        let mut created = self.created();
+        if *created {
+            let _ = std::fs::remove_file(partial);
+            *created = false;
+        }
+    }
+}
+
 /// Where [`VmImage::copy_to`] writes a copy until it is complete.
 pub(crate) fn partial_path(destination: &Path) -> PathBuf {
     let mut path = destination.as_os_str().to_os_string();
@@ -185,34 +221,41 @@ pub(crate) fn partial_path(destination: &Path) -> PathBuf {
 const COPY_CHUNK: usize = 1024 * 1024;
 
 /// Copy `source` to the new file `destination`, writing only the non-zero
-/// blocks of the source's data extents. Nothing is created once `cancelled`
-/// is set, and a file this created is removed on any failure, cancellation
+/// blocks of the source's data extents. Nothing is created once the copy is
+/// cancelled, and a file this created is removed on any failure, cancellation
 /// included: the caller may be gone, and nobody else would.
 fn sparse_copy(
     source: &std::fs::File,
     destination: &Path,
-    cancelled: &AtomicBool,
+    state: &CopyState,
 ) -> std::io::Result<()> {
     let interrupted =
         || std::io::Error::new(std::io::ErrorKind::Interrupted, "the start was cut short");
-    if cancelled.load(Ordering::SeqCst) {
-        return Err(interrupted());
-    }
-    let out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(destination)?;
-    let written = write_sparse(source, &out, cancelled).and_then(|()| {
+    let out = {
+        // Checked and created under the lock, so that a copy cancelled
+        // meanwhile knows whether there is a file of its own to remove.
+        let mut created = state.created();
+        if state.is_cancelled() {
+            return Err(interrupted());
+        }
+        let out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)?;
+        *created = true;
+        out
+    };
+    let written = write_sparse(source, &out, &state.cancelled).and_then(|()| {
         // Cut short as the copy ended: the caller will not link it.
-        if cancelled.load(Ordering::SeqCst) {
+        if state.is_cancelled() {
             Err(interrupted())
         } else {
             Ok(())
         }
     });
     if written.is_err() {
-        let _ = std::fs::remove_file(destination);
+        state.remove_created(destination);
     }
     written
 }
@@ -428,9 +471,42 @@ mod tests {
         let s = Scratch::new();
         let image = VmImage::open(&s.file("vm.raw", &[1u8; 4096]), &AdmittedImage::Any).unwrap();
         let destination = s.path("copy.raw.partial");
-        let cancelled = AtomicBool::new(true);
-        assert!(sparse_copy(&image.file, &destination, &cancelled).is_err());
+        let state = CopyState::default();
+        state.cancel(&destination);
+        assert!(sparse_copy(&image.file, &destination, &state).is_err());
         assert!(!destination.exists());
+    }
+
+    /// A copy dropped while its worker is still queued created no partial
+    /// file: the one at that name is another copy's, and stays.
+    #[test]
+    fn a_copy_dropped_before_its_worker_runs_leaves_another_copys_partial() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let s = Scratch::new();
+        let image = VmImage::open(&s.file("vm.raw", b"image"), &AdmittedImage::Any).unwrap();
+        let copy = s.path("copy.raw");
+        std::fs::write(partial_path(&copy), b"another copy's partial").unwrap();
+
+        runtime.block_on(async {
+            // Hold the only blocking thread, so the copy's worker stays queued.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let mut copying = Box::pin(image.copy_to(&copy));
+            assert!(futures::poll!(copying.as_mut()).is_pending());
+            drop(copying);
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+        });
+        drop(runtime);
+
+        assert_eq!(
+            std::fs::read(partial_path(&copy)).unwrap(),
+            b"another copy's partial"
+        );
+        assert!(!copy.exists());
     }
 
     /// A copy dropped before its worker ran: the worker, run later, leaves no

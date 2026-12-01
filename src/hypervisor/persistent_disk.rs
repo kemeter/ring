@@ -111,7 +111,7 @@ pub(crate) fn attach(
     let record = record_path(instance_disk, extension);
     if let Ok(meta) = std::fs::symlink_metadata(instance_disk) {
         if meta.file_type().is_symlink() && disk_id(instance_disk).ok() == Some(id) {
-            return std::fs::write(&record, id.record()).map_err(RuntimeError::Io);
+            return write_record(&record, id);
         }
         return Err(RuntimeError::VmStartFailed(format!(
             "'{}' already exists and is not a link to '{}'",
@@ -128,13 +128,30 @@ pub(crate) fn attach(
     }
 
     // The record first: a link is never without the identity it stands for.
-    std::fs::write(&record, id.record()).map_err(RuntimeError::Io)?;
+    write_record(&record, id)?;
     std::os::unix::fs::symlink(target, instance_disk).map_err(RuntimeError::Io)
+}
+
+/// Write `record` whole or not at all: a record cut short by a crash would
+/// refuse every attachment in the directory (see [`holder`]).
+fn write_record(record: &Path, id: DiskId) -> Result<(), RuntimeError> {
+    let mut temporary = record.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::fs::write(&temporary, id.record())
+        .and_then(|()| std::fs::rename(&temporary, record))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            RuntimeError::Io(e)
+        })
 }
 
 /// The instance in `dir` holding the disk `id`, other than `own`: one whose
 /// record names `id` while its link is there, or, without a record (an
 /// instance attached by an earlier Ring), one whose link reaches `id`.
+///
+/// Whatever cannot be inspected (an entry, a record that cannot be read or
+/// parsed) may be a holder of this disk, so it refuses the attachment, naming
+/// what is in the way.
 fn holder(
     dir: &Path,
     id: DiskId,
@@ -146,7 +163,14 @@ fn holder(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(RuntimeError::Io(e)),
     };
-    for entry in entries.flatten() {
+    let unknown = |what: &Path, why: &dyn std::fmt::Display| {
+        RuntimeError::VmStartFailed(format!(
+            "cannot tell whether '{}' holds the disk, so it is not attached: {why}",
+            what.display()
+        ))
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| unknown(dir, &e))?;
         let path = entry.path();
         if path == own {
             continue;
@@ -155,15 +179,18 @@ fn holder(
         let Some(instance) = name.to_str().and_then(|n| n.strip_suffix(extension)) else {
             continue;
         };
-        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
-        if !is_link {
+        let file_type = entry.file_type().map_err(|e| unknown(&path, &e))?;
+        if !file_type.is_symlink() {
             continue;
         }
-        let held = match std::fs::read_to_string(record_path(&path, extension)) {
-            Ok(record) => DiskId::parse(&record),
+        let record = record_path(&path, extension);
+        let held = match std::fs::read_to_string(&record) {
+            Ok(content) => Some(
+                DiskId::parse(&content)
+                    .ok_or_else(|| unknown(&record, &"the record is malformed"))?,
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => disk_id(&path).ok(),
-            // Unreadable: whose disk it is cannot be told, so it may be this one.
-            Err(_) => Some(id),
+            Err(e) => return Err(unknown(&record, &e)),
         };
         if held == Some(id) {
             return Ok(Some(instance.to_string()));
@@ -313,6 +340,33 @@ mod tests {
         // A private copy (a plain file) of the same bytes is not a holder.
         std::fs::write(s.link("copy"), b"guest data").unwrap();
         attach_path(&disk, &s.link("a"), ".raw").unwrap();
+    }
+
+    /// A holder whose record is empty, truncated or unreadable may hold any
+    /// disk: nothing is attached until the record is fixed, and the error
+    /// names it.
+    #[test]
+    fn a_holder_with_a_bad_record_refuses_the_attachment() {
+        let s = Scratch::new();
+        let disk = s.disk("vm.raw");
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
+        let record = record_path(&s.link("old"), ".raw");
+        for bad in ["", "file 12", "file x y", "file 1 2 3", "tape 4"] {
+            std::fs::write(&record, bad).unwrap();
+            match attach_path(&disk, &s.link("new"), ".raw") {
+                Err(RuntimeError::VmStartFailed(why)) => {
+                    assert!(why.contains(&*record.to_string_lossy()), "{why}")
+                }
+                other => panic!("expected a refusal for {bad:?}, got {other:?}"),
+            }
+            assert!(std::fs::symlink_metadata(s.link("new")).is_err());
+        }
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(matches!(
+            attach_path(&disk, &s.link("new"), ".raw"),
+            Err(RuntimeError::VmStartFailed(why)) if why.contains(&*record.to_string_lossy())
+        ));
     }
 
     #[test]

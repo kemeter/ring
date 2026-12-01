@@ -995,8 +995,21 @@ fn validate_image_content(
     if !(wants_cloud_init || persistent) {
         return;
     }
-    let squashfs = crate::hypervisor::image::VmImage::open(&input.image, admitted)
-        .is_ok_and(|image| image.is_squashfs());
+    // An image that cannot be opened as admitted (missing, swapped since
+    // admission) is refused, not taken for one that is not a squashfs: the
+    // boot would fail after a redeploy removed the deployment it replaces.
+    // The violation stays generic, so it tells nothing of the file.
+    let squashfs = match crate::hypervisor::image::VmImage::open(&input.image, admitted) {
+        Ok(image) => image.is_squashfs(),
+        Err(_) => {
+            errors.push(Violation::new(
+                "image",
+                "the image cannot be opened as admitted",
+                "deployment.image.unavailable",
+            ));
+            return;
+        }
+    };
     if !squashfs {
         return;
     }
@@ -5979,9 +5992,15 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert_eq!(body["config"]["persistent_disk"], true);
 
-        let mut firecracker = persistent_vm("fc", "/tmp/fc.ext4");
+        // Firecracker reads the image to rule out a squashfs: it exists.
+        let dir = std::env::temp_dir().join(format!("ring-pdisk-fc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("fc.ext4");
+        std::fs::write(&image, b"an ext4 image").unwrap();
+        let mut firecracker = persistent_vm("fc", image.to_str().unwrap());
         firecracker["runtime"] = json!("firecracker");
         let (status, codes, _) = persistent_disk_response(&server, &token, firecracker).await;
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
     }
 
@@ -6260,8 +6279,9 @@ mod tests {
     }
 
     /// The probe reads only the file admission allowed: a link swapped to a
-    /// squashfs since admission is not read, and gives its format away in no
-    /// violation.
+    /// squashfs since admission is not read, gives its format away in no
+    /// violation, and is still refused, so that a redeploy never replaces a
+    /// working deployment with one that cannot boot.
     #[test]
     fn the_image_probe_reads_only_what_admission_allowed() {
         use crate::models::security_level::AdmittedImage;
@@ -6284,7 +6304,12 @@ mod tests {
         let allowed = AdmittedImage::At(dir.join("allowed.ext4").canonicalize().unwrap());
         let mut violations = ViolationList::new();
         validate_image_content(&deployment, &allowed, &mut violations);
-        assert!(violations.is_empty());
+        let codes: Vec<_> = violations
+            .violations
+            .iter()
+            .map(|v| v.code.clone())
+            .collect();
+        assert_eq!(codes, vec!["deployment.image.unavailable".to_string()]);
 
         let mut violations = ViolationList::new();
         validate_image_content(&deployment, &AdmittedImage::Any, &mut violations);
