@@ -1034,6 +1034,23 @@ impl FirecrackerLifecycle {
             self.kill_pid(pid).await;
         }
 
+        // Forwarders a crashed server spawned for this instance, which no
+        // guard kills: they would hold the published ports. Only those it
+        // recorded. One that may still run keeps the instance, its files and
+        // its network slot for a later pass: released, the slot and the port
+        // could go to another instance while the forwarder still holds them.
+        if let Err(e) = crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
+        ) {
+            warn!(
+                "Firecracker: cannot stop the helpers of {}, kept for a later pass: {}",
+                instance_id, e
+            );
+            return false;
+        }
+
         // Delete the host tap. For instances we booted it's in `taps` and its
         // Drop runs TapDevice::delete. After a restart, or for a start that
         // failed or was cut short, the map holds none: the tap is found from
@@ -1052,14 +1069,6 @@ impl FirecrackerLifecycle {
                 TapDevice::adopt(&net.tap_name).delete();
             }
         }
-        // Forwarders a crashed server spawned for this instance, which no
-        // guard kills: they would hold the published ports. Only those it
-        // recorded.
-        crate::hypervisor::helper_process::kill_instance_helpers(
-            Path::new(&self.config.socket_dir),
-            instance_id,
-            "",
-        );
         crate::hypervisor::net_slots::slots().release(instance_id);
 
         let _ = std::fs::remove_file(&socket_path);
@@ -1289,6 +1298,24 @@ impl FirecrackerLifecycle {
             {
                 continue;
             }
+            // A forwarder orphaned by an unclean exit of the previous
+            // ring-server is reparented to init and still holds the port;
+            // kill it first so the re-spawn below doesn't hit "address
+            // already in use". No-op when the old server SIGKILLed it or
+            // exited cleanly (Drop killed it). Before the tap is adopted: its
+            // guard deletes it when dropped, so skipping the instance after
+            // would cut a running guest's network.
+            if let Err(e) = crate::hypervisor::helper_process::kill_instance_helpers(
+                Path::new(&self.config.socket_dir),
+                &instance_id,
+                "forward-",
+            ) {
+                warn!(
+                    "Firecracker: cannot stop the old forwarders of {}, ports not re-adopted: {}",
+                    instance_id, e
+                );
+                continue;
+            }
             let net = crate::hypervisor::net_slots::slots().lookup(&instance_id);
             // The tap is persistent, so it's still on the host — adopt by name
             // and bring it back under our ownership. ensure_outbound_nat is
@@ -1298,16 +1325,6 @@ impl FirecrackerLifecycle {
             // new start is refused.
             let _ = crate::hypervisor::host_nat::ensure_outbound_nat();
 
-            // A forwarder orphaned by an unclean exit of the previous
-            // ring-server is reparented to init and still holds the port;
-            // kill it first so the re-spawn below doesn't hit "address
-            // already in use". No-op when the old server SIGKILLed it or
-            // exited cleanly (Drop killed it).
-            crate::hypervisor::helper_process::kill_instance_helpers(
-                Path::new(&self.config.socket_dir),
-                &instance_id,
-                "forward-",
-            );
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
             let mut ok = true;
             for (i, p) in deployment.ports.iter().enumerate() {

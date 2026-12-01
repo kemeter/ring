@@ -288,7 +288,7 @@ mod tests {
             .unwrap();
         std::mem::forget(mount);
 
-        helper_process::kill_instance_helpers(&dir, "vm-1", "");
+        helper_process::kill_instance_helpers(&dir, "vm-1", "").unwrap();
 
         let mut gone = false;
         for _ in 0..50 {

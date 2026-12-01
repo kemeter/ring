@@ -1179,8 +1179,15 @@ impl CloudHypervisorLifecycle {
         }
 
         // Also kills the forwarders a crashed server spawned for this
-        // instance, which would hold the published ports.
-        self.cleanup_instance_artifacts(instance_id).await;
+        // instance, which would hold the published ports. One that may still
+        // run keeps the instance, and its network slot, for a later pass.
+        if let Err(e) = self.cleanup_instance_artifacts(instance_id).await {
+            warn!(
+                "cannot stop the helpers of {}, kept for a later pass: {}",
+                instance_id, e
+            );
+            return false;
+        }
         crate::hypervisor::net_slots::slots().release(instance_id);
 
         info!("Cloud Hypervisor VM {} stopped", instance_id);
@@ -1214,7 +1221,14 @@ impl CloudHypervisorLifecycle {
         }
         for instance_id in seen_ids {
             match self.belongs_to(&instance_id, deployment_id).await {
-                Ok(true) => self.cleanup_instance_artifacts(&instance_id).await,
+                Ok(true) => {
+                    if let Err(e) = self.cleanup_instance_artifacts(&instance_id).await {
+                        warn!(
+                            "cannot stop the helpers of {}, kept for a later pass: {}",
+                            instance_id, e
+                        );
+                    }
+                }
                 Ok(false) => {}
                 Err(e) => warn!(
                     "cannot read the owner of {}, left in place: {}",
@@ -1229,7 +1243,19 @@ impl CloudHypervisorLifecycle {
     /// `stop_vm` (after the CH API shutdown) and on its own when CH has
     /// already exited (e.g. `kind: job` guest powered off and took the
     /// process down with it).
-    async fn cleanup_instance_artifacts(&self, instance_id: &str) {
+    ///
+    /// Fails, removing nothing, when a helper a crashed server spawned may
+    /// still run: the instance stays on disk, found by the next pass, which
+    /// tries again, instead of releasing a network slot and a published port
+    /// the helper still holds.
+    async fn cleanup_instance_artifacts(&self, instance_id: &str) -> std::io::Result<()> {
+        // The helpers a crashed server spawned (virtiofsd, socat), which no
+        // guard in the maps owns: only those it recorded.
+        crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
+        )?;
         let instance_image = self.instance_image_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&instance_image).await {
             debug!(
@@ -1286,13 +1312,6 @@ impl CloudHypervisorLifecycle {
         if let Ok(mut map) = self.virtiofs_mounts.lock() {
             let _ = map.remove(instance_id);
         }
-        // The helpers a crashed server spawned (virtiofsd, socat), which no
-        // guard in the maps owns: only those it recorded.
-        crate::hypervisor::helper_process::kill_instance_helpers(
-            Path::new(&self.config.socket_dir),
-            instance_id,
-            "",
-        );
         if let Ok(mut map) = self.port_forwarders.lock() {
             let _ = map.remove(instance_id);
         }
@@ -1313,6 +1332,7 @@ impl CloudHypervisorLifecycle {
         let _ = tokio::fs::remove_file(new_file_staging(&self.owner_path(instance_id))).await;
         // Last, so every other file of the instance always has an owner.
         let _ = tokio::fs::remove_file(self.owner_path(instance_id)).await;
+        Ok(())
     }
 
     /// Instance ids of a deployment, read from disk: every instance keeps its
@@ -2255,6 +2275,32 @@ mod tests {
         assert!(dir.join("ch-abcdef12-bbbb.raw").exists());
         assert!(dir.join("ch-abcdef12-bbbb.console.log").exists());
         assert_eq!(lc.instance_ids(b).await.unwrap(), vec!["ch-abcdef12-bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A helper record that cannot be read may name a forwarder still holding
+    /// a published port: the stop fails, and the instance stays on disk for
+    /// the teardown's next pass instead of being reported gone.
+    #[tokio::test]
+    async fn a_helper_that_may_still_run_keeps_its_instance() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let id = "ch-abcdef12-held";
+        touch(&dir, &format!("{id}.raw"));
+        own(&dir, id, "abcdef12-aaaa");
+        // A directory in place of the record: it cannot be read.
+        std::fs::create_dir(dir.join(format!("{id}.forward-0.helper"))).unwrap();
+
+        let mut deployment = job_deployment(DeploymentStatus::Deleted);
+        deployment.id = "abcdef12-aaaa".to_string();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert_eq!(deployment.instances, vec![id.to_string()]);
+        assert!(dir.join(format!("{id}.raw")).exists());
+        assert!(dir.join(format!("{id}.owner")).exists());
+
+        std::fs::remove_dir(dir.join(format!("{id}.forward-0.helper"))).unwrap();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert!(deployment.instances.is_empty());
+        assert!(!dir.join(format!("{id}.raw")).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 

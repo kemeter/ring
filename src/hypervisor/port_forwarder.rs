@@ -149,7 +149,9 @@ pub(crate) fn kill_unrecorded_forwarder(
         if runs_it(pid) {
             // Checked again once the pid is pinned, so a pid reused since
             // the scan is not killed.
-            helper_process::signal_if(pid, runs_it);
+            if let Err(e) = helper_process::signal_if(pid, |pid| Ok(runs_it(pid))) {
+                warn!("cannot stop the unrecorded forwarder {pid}: {e}");
+            }
         }
     }
 }
@@ -353,7 +355,7 @@ mod tests {
             .unwrap();
         std::mem::forget(fw);
 
-        helper_process::kill_instance_helpers(&dir, "vm-1", "forward-");
+        helper_process::kill_instance_helpers(&dir, "vm-1", "forward-").unwrap();
 
         let mut gone = false;
         for _ in 0..50 {
