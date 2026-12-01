@@ -11,6 +11,11 @@
 //! other link in the socket directory points at it. Disks are compared by what
 //! they are (device and inode, or device number for a block device), not by
 //! path, so a hard link or a second name for a device is still the same disk.
+//!
+//! A link names a path, and the VMM writes the file it opened: renamed, and
+//! another file put at its old path, the disk would no longer be found through
+//! the link. Each instance also records the identity of the disk it opened in
+//! `<instance>.disk-id`, which is what holders are compared by.
 
 use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::image::VmImage;
@@ -37,6 +42,41 @@ pub(crate) fn disk_id(path: &Path) -> std::io::Result<DiskId> {
             ino: meta.ino(),
         }
     })
+}
+
+impl DiskId {
+    fn record(&self) -> String {
+        match self {
+            DiskId::File { dev, ino } => format!("file {dev} {ino}"),
+            DiskId::Block { rdev } => format!("block {rdev}"),
+        }
+    }
+
+    fn parse(record: &str) -> Option<Self> {
+        let mut words = record.split_whitespace();
+        let id = match (words.next()?, words.next()?.parse().ok()?) {
+            ("file", dev) => DiskId::File {
+                dev,
+                ino: words.next()?.parse().ok()?,
+            },
+            ("block", rdev) => DiskId::Block { rdev },
+            _ => return None,
+        };
+        words.next().is_none().then_some(id)
+    }
+}
+
+/// The suffix of the file recording which disk an instance opened.
+const RECORD_SUFFIX: &str = ".disk-id";
+
+/// `<instance>.disk-id`, for the instance whose disk is `instance_disk`.
+pub(crate) fn record_path(instance_disk: &Path, extension: &str) -> std::path::PathBuf {
+    let name = instance_disk
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let instance = name.strip_suffix(extension).unwrap_or(&name);
+    instance_disk.with_file_name(format!("{instance}{RECORD_SUFFIX}"))
 }
 
 /// Link `instance_disk` (the instance's disk path in the socket directory,
@@ -68,9 +108,10 @@ pub(crate) fn attach(
 
     // A link this instance already holds (a start retried after the link was
     // made) is reused as long as it still points at the same disk.
+    let record = record_path(instance_disk, extension);
     if let Ok(meta) = std::fs::symlink_metadata(instance_disk) {
         if meta.file_type().is_symlink() && disk_id(instance_disk).ok() == Some(id) {
-            return Ok(());
+            return std::fs::write(&record, id.record()).map_err(RuntimeError::Io);
         }
         return Err(RuntimeError::VmStartFailed(format!(
             "'{}' already exists and is not a link to '{}'",
@@ -86,10 +127,14 @@ pub(crate) fn attach(
         ));
     }
 
+    // The record first: a link is never without the identity it stands for.
+    std::fs::write(&record, id.record()).map_err(RuntimeError::Io)?;
     std::os::unix::fs::symlink(target, instance_disk).map_err(RuntimeError::Io)
 }
 
-/// The instance whose link in `dir` reaches the disk `id`, other than `own`.
+/// The instance in `dir` holding the disk `id`, other than `own`: one whose
+/// record names `id` while its link is there, or, without a record (an
+/// instance attached by an earlier Ring), one whose link reaches `id`.
 fn holder(
     dir: &Path,
     id: DiskId,
@@ -111,7 +156,16 @@ fn holder(
             continue;
         };
         let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
-        if is_link && disk_id(&path).ok() == Some(id) {
+        if !is_link {
+            continue;
+        }
+        let held = match std::fs::read_to_string(record_path(&path, extension)) {
+            Ok(record) => DiskId::parse(&record),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => disk_id(&path).ok(),
+            // Unreadable: whose disk it is cannot be told, so it may be this one.
+            Err(_) => Some(id),
+        };
+        if held == Some(id) {
             return Ok(Some(instance.to_string()));
         }
     }
@@ -190,6 +244,26 @@ mod tests {
 
         std::fs::remove_file(s.link("old")).unwrap();
         attach_path(&disk, &s.link("new"), ".raw").unwrap();
+    }
+
+    /// The disk a VMM opened was renamed, and another file put at its old
+    /// path: the holder's link now leads to that file, but the disk it holds
+    /// is still the renamed one.
+    #[test]
+    fn a_held_disk_renamed_away_is_still_in_use() {
+        let s = Scratch::new();
+        let disk = s.disk("vm.raw");
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
+        let renamed = s.0.join("renamed.raw");
+        std::fs::rename(&disk, &renamed).unwrap();
+        s.disk("vm.raw");
+
+        assert!(matches!(
+            attach_path(&renamed, &s.link("new"), ".raw"),
+            Err(RuntimeError::DiskInUse(..))
+        ));
+        // The file now at the old path is no one's.
+        attach_path(&disk, &s.link("other"), ".raw").unwrap();
     }
 
     #[test]

@@ -618,6 +618,9 @@ impl FirecrackerLifecycle {
                 )));
             }
         };
+        // The VMM holds the image now if it boots on it, and a copy is made:
+        // Ring's own descriptor is not kept through the rest of the boot.
+        drop(image);
         let Some(pid) = child.id() else {
             let _ = std::fs::remove_file(&rootfs_rw);
             return Err(RuntimeError::VmStartFailed(
@@ -1054,6 +1057,14 @@ impl FirecrackerLifecycle {
 
         let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_file(self.rootfs_path(instance_id));
+        // What a copy cut short by a crash left.
+        let _ = std::fs::remove_file(crate::hypervisor::image::partial_path(Path::new(
+            &self.rootfs_path(instance_id),
+        )));
+        let _ = std::fs::remove_file(crate::hypervisor::persistent_disk::record_path(
+            Path::new(&self.rootfs_path(instance_id)),
+            ".ext4",
+        ));
         let _ = std::fs::remove_file(self.cidata_path(instance_id));
         let _ = std::fs::remove_file(self.guest_config_path(instance_id));
         crate::hypervisor::cloud_init::remove_seed_leftovers(
@@ -1363,6 +1374,25 @@ impl FirecrackerLifecycle {
             }
         }
         ids
+    }
+
+    /// A new instance id of `deployment_id` no file of the socket directory
+    /// carries yet. A failed start removes every file of its id: an id that
+    /// is another instance's would have it remove that instance's disk, and
+    /// stop its VM.
+    fn unused_instance_id(&self, deployment_id: &str) -> String {
+        loop {
+            let candidate = format!("{}-{}", deployment_id, tiny_id());
+            let prefix = format!("{candidate}.");
+            let taken = std::fs::read_dir(&self.config.socket_dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            });
+            if !taken {
+                return candidate;
+            }
+        }
     }
 
     /// Whether an instance is genuinely alive: its API socket is on disk AND a
@@ -1754,7 +1784,7 @@ impl InstanceDriver for FirecrackerLifecycle {
                 self.config.socket_dir, e
             ))
         })?;
-        let instance_id = format!("{}-{}", deployment.id, tiny_id());
+        let instance_id = self.unused_instance_id(&deployment.id);
         let start = self
             .starts
             .begin(socket_dir, &instance_id)

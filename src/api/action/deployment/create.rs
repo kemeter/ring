@@ -978,8 +978,14 @@ fn validate_environment_units(input: &DeploymentInput, errors: &mut ViolationLis
 /// without cloud-init, and is read-only. Refused here rather than at boot,
 /// where the deployment it replaces would already be gone. Reads the image, so
 /// it runs once the request is authorized and the image admitted: an image the
-/// caller may not use is never opened on their behalf.
-fn validate_image_content(input: &deployments::Deployment, errors: &mut ViolationList) {
+/// caller may not use is never opened on their behalf. `admitted` is what
+/// admission decided, and the file opened is checked against it, as the
+/// runtime does: a link swapped since admission is not read.
+fn validate_image_content(
+    input: &deployments::Deployment,
+    admitted: &crate::models::security_level::AdmittedImage,
+    errors: &mut ViolationList,
+) {
     if input.runtime != "firecracker" {
         return;
     }
@@ -989,8 +995,7 @@ fn validate_image_content(input: &deployments::Deployment, errors: &mut Violatio
     if !(wants_cloud_init || persistent) {
         return;
     }
-    let admitted = crate::models::security_level::AdmittedImage::Any;
-    let squashfs = crate::hypervisor::image::VmImage::open(&input.image, &admitted)
+    let squashfs = crate::hypervisor::image::VmImage::open(&input.image, admitted)
         .is_ok_and(|image| image.is_squashfs());
     if !squashfs {
         return;
@@ -1607,47 +1612,15 @@ pub(crate) async fn create(
         return violations.into_response();
     }
 
-    // The checks that read the image, once the caller may use it.
-    let mut violations = ViolationList::new();
-    validate_image_content(&deployment, &mut violations);
-    if violations.is_empty() {
-        persistent_disk_conflicts(&pool, &deployment, &mut violations).await;
-    }
-    if !violations.is_empty() {
-        return violations.into_response();
-    }
-
-    // Auto-create namespace if it doesn't exist
-    match namespace::find_by_name(&pool, &input.namespace).await {
-        Ok(None) => {
-            // Creating a namespace is an administrative act gated by
-            // `namespaces:write`. Deploying into a namespace that does not exist
-            // yet must not become a side door around that: without this check,
-            // `deployments:write` alone would let an operator create namespaces
-            // simply by naming one, and the boundary we document would not hold.
-            if let Err(response) = require_scope(&auth.source, "namespaces:write") {
-                return response;
-            }
-
-            let new_namespace = namespace::Namespace {
-                id: Uuid::new_v4().to_string(),
-                created_at: Utc::now().to_string(),
-                updated_at: None,
-                name: input.namespace.clone(),
-                security_level: None,
-            };
-            if let Err(e) = namespace::create(&pool, new_namespace).await
-                && !e.to_string().contains("UNIQUE constraint failed")
-            {
-                error!("Failed to create namespace '{}': {}", input.namespace, e);
-                let message = Message {
-                    message: "Failed to create namespace".to_string(),
-                };
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(message)).into_response();
-            }
-            info!("Namespace '{}' created automatically", input.namespace);
-        }
-        Ok(Some(_)) => {}
+    // Auto-create namespace if it doesn't exist. Creating a namespace is an
+    // administrative act gated by `namespaces:write`. Deploying into a
+    // namespace that does not exist yet must not become a side door around
+    // that: without this check, `deployments:write` alone would let an
+    // operator create namespaces simply by naming one, and the boundary we
+    // document would not hold. Checked before the image is read, which only
+    // an authorized request may have done.
+    let namespace_exists = match namespace::find_by_name(&pool, &input.namespace).await {
+        Ok(found) => found.is_some(),
         Err(e) => {
             error!("Failed to check namespace '{}': {}", input.namespace, e);
             let message = Message {
@@ -1655,6 +1628,45 @@ pub(crate) async fn create(
             };
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(message)).into_response();
         }
+    };
+    if !namespace_exists && let Err(response) = require_scope(&auth.source, "namespaces:write") {
+        return response;
+    }
+
+    // The checks that read the image, once the caller may use it, and only
+    // the file admission allowed.
+    let admitted = security_level::AdmittedImage::decide(
+        &deployment,
+        level,
+        &configuration.server.admission.allowed_image_paths,
+    );
+    let mut violations = ViolationList::new();
+    validate_image_content(&deployment, &admitted, &mut violations);
+    if violations.is_empty() {
+        persistent_disk_conflicts(&pool, &deployment, &mut violations).await;
+    }
+    if !violations.is_empty() {
+        return violations.into_response();
+    }
+
+    if !namespace_exists {
+        let new_namespace = namespace::Namespace {
+            id: Uuid::new_v4().to_string(),
+            created_at: Utc::now().to_string(),
+            updated_at: None,
+            name: input.namespace.clone(),
+            security_level: None,
+        };
+        if let Err(e) = namespace::create(&pool, new_namespace).await
+            && !e.to_string().contains("UNIQUE constraint failed")
+        {
+            error!("Failed to create namespace '{}': {}", input.namespace, e);
+            let message = Message {
+                message: "Failed to create namespace".to_string(),
+            };
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(message)).into_response();
+        }
+        info!("Namespace '{}' created automatically", input.namespace);
     }
 
     match deploy(&pool, deployment, params.force).await {
@@ -6245,6 +6257,42 @@ mod tests {
             persistent_disk_response(&server, &token, vm_with_cloud_init(cloud_init.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert_eq!(body["config"]["cloud_init"], cloud_init);
+    }
+
+    /// The probe reads only the file admission allowed: a link swapped to a
+    /// squashfs since admission is not read, and gives its format away in no
+    /// violation.
+    #[test]
+    fn the_image_probe_reads_only_what_admission_allowed() {
+        use crate::models::security_level::AdmittedImage;
+        let dir = std::env::temp_dir().join(format!("ring-probe-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("allowed.ext4"), b"ext4").unwrap();
+        std::fs::write(dir.join("other.squashfs"), b"hsqs").unwrap();
+        let link = dir.join("vm.img");
+        std::os::unix::fs::symlink(dir.join("other.squashfs"), &link).unwrap();
+        let deployment: deployments::Deployment = serde_json::from_value(json!({
+            "id": "d", "created_at": "", "updated_at": null, "status": "pending",
+            "reason": null, "message": null, "restart_count": 0,
+            "namespace": "ns", "name": "vm", "image": link.to_string_lossy(),
+            "config": { "cloud_init": { "hostname": "vm" } },
+            "runtime": "firecracker", "kind": "worker", "replicas": 1,
+            "command": [], "labels": {}, "environment": {}, "volumes": "[]"
+        }))
+        .unwrap();
+
+        let allowed = AdmittedImage::At(dir.join("allowed.ext4").canonicalize().unwrap());
+        let mut violations = ViolationList::new();
+        validate_image_content(&deployment, &allowed, &mut violations);
+        assert!(violations.is_empty());
+
+        let mut violations = ViolationList::new();
+        validate_image_content(&deployment, &AdmittedImage::Any, &mut violations);
+        assert!(
+            !violations.is_empty(),
+            "the squashfs is refused when it may be read"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn vm_with_environment_units(units: serde_json::Value) -> serde_json::Value {

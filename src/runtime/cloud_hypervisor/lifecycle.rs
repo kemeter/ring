@@ -643,6 +643,9 @@ impl CloudHypervisorLifecycle {
                 RuntimeError::VmStartFailed(format!("Failed to start cloud-hypervisor: {}", e))
             })?;
 
+        // The VMM holds the image now if it boots on it, and a copy is made:
+        // Ring's own descriptor is not kept through the rest of the boot.
+        drop(image);
         if let Some(pid) = child.id()
             && let Ok(mut map) = self.pids.lock()
         {
@@ -1092,6 +1095,15 @@ impl CloudHypervisorLifecycle {
                 instance_image, e
             );
         }
+
+        // What a copy cut short by a crash left.
+        let _ =
+            tokio::fs::remove_file(crate::hypervisor::image::partial_path(&instance_image)).await;
+        let _ = tokio::fs::remove_file(crate::hypervisor::persistent_disk::record_path(
+            &instance_image,
+            ".raw",
+        ))
+        .await;
 
         let cidata_iso = self.cidata_iso_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&cidata_iso).await {

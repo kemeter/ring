@@ -120,49 +120,108 @@ impl VmImage {
     /// Copy the image to `destination`, a new file, keeping it sparse: holes
     /// stay holes, and so do blocks of zeroes. The copy stops when the future
     /// is dropped (the start was cut short).
+    ///
+    /// The copy is written to `<destination>.partial`, then linked to
+    /// `destination` once complete: a destination that already exists (another
+    /// instance's disk) is never written nor removed, and a partial copy never
+    /// carries the name of an instance's disk, which would read as an instance
+    /// that ended. Only the partial file is removed on a failure, by the worker
+    /// that created it, cut short or not.
     pub(crate) async fn copy_to(&self, destination: &Path) -> Result<(), RuntimeError> {
         let source = self.file.try_clone().map_err(RuntimeError::Io)?;
-        let destination_path = destination.to_path_buf();
+        let partial = partial_path(destination);
         let cancelled = Arc::new(AtomicBool::new(false));
-        struct CancelOnDrop(Arc<AtomicBool>);
+        /// While armed, stops the worker when the copy is dropped, and
+        /// removes what it wrote so far: the worker removes what it writes
+        /// after that.
+        struct CancelOnDrop {
+            cancelled: Arc<AtomicBool>,
+            partial: PathBuf,
+            armed: bool,
+        }
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Relaxed);
+                if self.armed && !self.cancelled.swap(true, Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&self.partial);
+                }
             }
         }
-        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let mut cancel = CancelOnDrop {
+            cancelled: Arc::clone(&cancelled),
+            partial: partial.clone(),
+            armed: true,
+        };
 
-        let copied = tokio::task::spawn_blocking(move || {
-            sparse_copy(&source, &destination_path, &cancelled)
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(format!("the image copy panicked: {e}")))?;
-        copied.map_err(|e| {
-            // A partial copy would read as an instance that ended.
-            let _ = std::fs::remove_file(destination);
+        let worker_partial = partial.clone();
+        let copied =
+            tokio::task::spawn_blocking(move || sparse_copy(&source, &worker_partial, &cancelled))
+                .await;
+        // The worker is done: it removed what it created if it failed, and a
+        // partial file it completed is this future's until it is linked.
+        cancel.armed = false;
+        let copied =
+            copied.map_err(|e| RuntimeError::Other(format!("the image copy panicked: {e}")))?;
+        let failed = |e: std::io::Error| {
             RuntimeError::VmStartFailed(format!(
                 "could not copy the image {} to {}: {e}",
                 self.real.display(),
                 destination.display()
             ))
-        })
+        };
+        copied.map_err(failed)?;
+        let linked = std::fs::hard_link(&partial, destination);
+        let _ = std::fs::remove_file(&partial);
+        linked.map_err(failed)
     }
+}
+
+/// Where [`VmImage::copy_to`] writes a copy until it is complete.
+pub(crate) fn partial_path(destination: &Path) -> PathBuf {
+    let mut path = destination.as_os_str().to_os_string();
+    path.push(".partial");
+    PathBuf::from(path)
 }
 
 const COPY_CHUNK: usize = 1024 * 1024;
 
 /// Copy `source` to the new file `destination`, writing only the non-zero
-/// blocks of the source's data extents.
+/// blocks of the source's data extents. Nothing is created once `cancelled`
+/// is set, and a file this created is removed on any failure, cancellation
+/// included: the caller may be gone, and nobody else would.
 fn sparse_copy(
     source: &std::fs::File,
     destination: &Path,
     cancelled: &AtomicBool,
 ) -> std::io::Result<()> {
+    let interrupted =
+        || std::io::Error::new(std::io::ErrorKind::Interrupted, "the start was cut short");
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
     let out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(destination)?;
+    let written = write_sparse(source, &out, cancelled).and_then(|()| {
+        // Cut short as the copy ended: the caller will not link it.
+        if cancelled.load(Ordering::SeqCst) {
+            Err(interrupted())
+        } else {
+            Ok(())
+        }
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(destination);
+    }
+    written
+}
+
+fn write_sparse(
+    source: &std::fs::File,
+    out: &std::fs::File,
+    cancelled: &AtomicBool,
+) -> std::io::Result<()> {
     let size = file_size(source)?;
     let fd = source.as_raw_fd();
     let mut buffer = vec![0u8; COPY_CHUNK];
@@ -182,7 +241,7 @@ fn sparse_copy(
         let end = seek(fd, start, libc::SEEK_HOLE).map_or(size, |hole| hole.min(size));
         let mut position = start;
         while position < end {
-            if cancelled.load(Ordering::Relaxed) {
+            if cancelled.load(Ordering::SeqCst) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "the start was cut short",
@@ -341,9 +400,70 @@ mod tests {
         );
         let allocated = std::fs::metadata(&copy).unwrap().blocks() * 512;
         assert!(allocated < 4 * 1024 * 1024, "{allocated} bytes allocated");
-        // Never over an existing file.
-        assert!(image.copy_to(&copy).await.is_err());
-        assert!(!copy.exists(), "a failed copy removes what it wrote");
+        assert!(!partial_path(&copy).exists());
+    }
+
+    /// The destination is another instance's disk when it exists: a copy
+    /// over it fails and leaves it as it was.
+    #[tokio::test]
+    async fn a_copy_never_touches_an_existing_destination() {
+        let s = Scratch::new();
+        let image = VmImage::open(&s.file("vm.raw", b"image"), &AdmittedImage::Any).unwrap();
+        let existing = s.path("other-instance.raw");
+        std::fs::write(&existing, b"another instance's disk").unwrap();
+
+        assert!(image.copy_to(&existing).await.is_err());
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"another instance's disk"
+        );
+        assert!(!partial_path(&existing).exists());
+    }
+
+    /// A worker that runs after the copy was dropped creates nothing; one
+    /// cut short midway removes what it wrote, under a name no instance's
+    /// disk has.
+    #[test]
+    fn a_cancelled_copy_leaves_nothing() {
+        let s = Scratch::new();
+        let image = VmImage::open(&s.file("vm.raw", &[1u8; 4096]), &AdmittedImage::Any).unwrap();
+        let destination = s.path("copy.raw.partial");
+        let cancelled = AtomicBool::new(true);
+        assert!(sparse_copy(&image.file, &destination, &cancelled).is_err());
+        assert!(!destination.exists());
+    }
+
+    /// A copy dropped before its worker ran: the worker, run later, leaves no
+    /// file behind for the next observation to find.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_copy_dropped_before_its_worker_runs_leaves_nothing() {
+        let s = Scratch::new();
+        let source = s.path("vm.raw");
+        std::fs::File::create(&source)
+            .unwrap()
+            .set_len(256 * 1024 * 1024)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .write_all_at(&vec![1u8; 64 * 1024 * 1024], 0)
+            .unwrap();
+        let image = VmImage::open(&source.to_string_lossy(), &AdmittedImage::Any).unwrap();
+        let copy = s.path("copy.raw");
+        let cut =
+            tokio::time::timeout(std::time::Duration::from_millis(1), image.copy_to(&copy)).await;
+        assert!(cut.is_err(), "the copy was meant to be cut short");
+        // Let any worker still running see the cancellation and clean up.
+        for _ in 0..200 {
+            if !partial_path(&copy).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!copy.exists());
+        assert!(!partial_path(&copy).exists());
     }
 
     /// A process given the image opens it through the inherited descriptor,
