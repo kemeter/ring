@@ -341,6 +341,12 @@ pub(crate) async fn execute(
                 ch_runtime_config.seccomp,
             );
             let ch_lifecycle = CloudHypervisorLifecycle::new(ch_runtime_config);
+            // Before the first pass: an instance started by a Ring without
+            // owner files is otherwise seen by no deployment.
+            match crate::models::deployments::ids_by_runtime(&pool, "cloud-hypervisor").await {
+                Ok(ids) => ch_lifecycle.adopt_ownerless_instances(&ids).await,
+                Err(e) => warn!("cannot load the Cloud Hypervisor deployments: {}", e),
+            }
             _ch_log_rotator = Some(ch_lifecycle.spawn_console_log_rotator());
             runtimes_map.insert("cloud-hypervisor".to_string(), Arc::new(ch_lifecycle));
         } else {

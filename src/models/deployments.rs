@@ -1043,6 +1043,19 @@ where
     Ok(rows.into_iter().map(Deployment::from).collect())
 }
 
+/// The ids of every deployment of `runtime` the database still holds,
+/// deleted ones included: a runtime matching what it finds on the host to the
+/// deployments it may belong to.
+pub(crate) async fn ids_by_runtime(
+    pool: &SqlitePool,
+    runtime: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM deployment WHERE runtime = ? ORDER BY rowid")
+        .bind(runtime)
+        .fetch_all(pool)
+        .await
+}
+
 pub(crate) async fn find(pool: &SqlitePool, id: &str) -> Result<Option<Deployment>, sqlx::Error> {
     let sql = format!("SELECT {} FROM deployment WHERE id = ?", SELECT_COLUMNS);
 
