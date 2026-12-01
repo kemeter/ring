@@ -1390,13 +1390,26 @@ impl CloudHypervisorLifecycle {
     /// leaving it out would read as a missing replica, and another would be
     /// started.
     async fn instance_ids(&self, deployment_id: &str) -> std::io::Result<Vec<String>> {
+        // Read before the owners are: an adoption completing during the scan
+        // may have claimed an instance after its owner was read as missing,
+        // which leaves it out of the scan all the same.
+        let adopted = self.adopted.load(std::sync::atomic::Ordering::SeqCst);
+        self.instance_ids_once_adopted(deployment_id, adopted).await
+    }
+
+    /// [`Self::instance_ids`], with `adopted` telling whether adoption had
+    /// completed before the scan began.
+    async fn instance_ids_once_adopted(
+        &self,
+        deployment_id: &str,
+        adopted: bool,
+    ) -> std::io::Result<Vec<String>> {
         let mut ids = Vec::new();
         for id in self.prefixed_instance_ids(deployment_id).await? {
             match self.owner_of(&id).await? {
                 Some(owner) if owner == deployment_id => ids.push(id),
                 Some(_) => {}
-                None if self.adopted.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.recorded_ambiguity(&id).await?.is_some() => {}
+                None if adopted || self.recorded_ambiguity(&id).await?.is_some() => {}
                 None => {
                     return Err(std::io::Error::other(format!(
                         "{id} has no owner yet, and may be an instance of {deployment_id}: \
@@ -2275,6 +2288,24 @@ mod tests {
 
     fn own(dir: &Path, instance_id: &str, deployment_id: &str) {
         std::fs::write(dir.join(format!("{instance_id}.owner")), deployment_id).unwrap();
+    }
+
+    /// An adoption that completes while a scan runs may have claimed an
+    /// instance the scan already read as ownerless: a scan that began before
+    /// adoption completed fails, whatever the flag says once it ends.
+    #[tokio::test]
+    async fn a_scan_begun_before_adoption_completed_fails_on_an_ownerless_instance() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-old.raw");
+        lc.adopted.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            lc.instance_ids_once_adopted("abcdef12-aaaa", false)
+                .await
+                .is_err()
+        );
+        assert!(lc.instance_ids("abcdef12-aaaa").await.unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A staging file an earlier crash left linked to a published owner is
