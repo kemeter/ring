@@ -2184,10 +2184,8 @@ mod tests {
 
     /// A VMM that never serves its API: a start on it waits for its socket.
     fn silent_vmm(dir: &Path) -> String {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("silent-vmm");
-        std::fs::write(&path, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fixtures::write_executable(&path, "#!/bin/sh\nexec sleep 30\n");
         path.to_string_lossy().into_owned()
     }
 

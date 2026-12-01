@@ -1290,16 +1290,13 @@ mod tests {
             std::fs::create_dir_all(dir.join("units")).unwrap();
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             let systemctl = dir.join("bin/systemctl");
-            std::fs::write(
+            crate::fixtures::write_executable(
                 &systemctl,
-                format!(
+                &format!(
                     "#!/bin/sh\necho \"$*\" >> {}\n",
                     dir.join("calls").display()
                 ),
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             FakeGuest(dir)
         }
 

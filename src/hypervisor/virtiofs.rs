@@ -211,19 +211,16 @@ mod tests {
     /// it: its guard exists from the spawn on.
     #[tokio::test]
     async fn a_spawn_cut_short_kills_the_daemon() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch_dir("cut-spawn");
         let pid_file = dir.join("pid");
         let binary = dir.join("virtiofsd");
-        std::fs::write(
+        crate::fixtures::write_executable(
             &binary,
-            format!(
+            &format!(
                 "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let shared = dir.join("shared");
         std::fs::create_dir_all(&shared).unwrap();
 
@@ -270,12 +267,10 @@ mod tests {
     /// found by the record written beside its socket.
     #[tokio::test]
     async fn a_recorded_daemon_outlives_no_crash() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = scratch_dir("recorded");
         let binary = dir.join("fake-virtiofsd");
         // Creates the socket it is given, then waits.
-        std::fs::write(&binary, "#!/bin/sh\ntouch \"$2\"\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fixtures::write_executable(&binary, "#!/bin/sh\ntouch \"$2\"\nexec sleep 30\n");
         let shared = dir.join("shared");
         std::fs::create_dir_all(&shared).unwrap();
         let socket = dir.join("vm-1.virtiofs-0.sock");
