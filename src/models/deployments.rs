@@ -253,6 +253,39 @@ pub(crate) struct DeploymentConfig {
     /// keys, a cloud-config of the user's own).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cloud_init: Option<CloudInitConfig>,
+    /// VM runtimes only: the systemd services of the guest that get the
+    /// deployment's environment, secrets included, e.g. `["app.service"]`.
+    /// Other services get none of it, so an unprivileged daemon of the image
+    /// does not read the secrets from its own environment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) environment_units: Vec<String>,
+}
+
+/// Most services `config.environment_units` may name.
+pub(crate) const MAX_ENVIRONMENT_UNITS: usize = 32;
+
+/// Whether `name` is a systemd service unit name, which Ring turns into the
+/// directory `/etc/systemd/system/<name>.d/` of the guest: ASCII letters,
+/// digits and `:_.@-\\`, ending in `.service`, at most 253 bytes so `<name>.d`
+/// is a valid file name. A template (`x@.service`), a stem ending in `-`
+/// (`x-.service`) or an instance whose template part ends in `-`
+/// (`x-@a.service`) is refused: systemd applies their drop-ins to every
+/// instance of the template, or to every service whose name starts with `x-`,
+/// which would hand the environment to services nobody listed.
+pub(crate) fn is_service_unit(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".service") else {
+        return false;
+    };
+    name.len() <= 253
+        && !stem.is_empty()
+        && !stem.starts_with(['.', '-'])
+        && !stem.ends_with(['@', '-'])
+        && !stem
+            .split_once('@')
+            .is_some_and(|(prefix, _)| prefix.ends_with('-'))
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":_.@-\\".contains(&b))
 }
 
 /// `config.cloud_init` of a VM deployment.
@@ -642,6 +675,10 @@ pub(crate) struct Deployment {
     /// its instances, and while backing off or failed (`reason` says why).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub(crate) waiting: Option<Waiting>,
+    /// What admission lets a VM boot on, set by the scheduler before a start.
+    /// Never stored nor returned.
+    #[serde(skip)]
+    pub(crate) admitted_image: crate::models::security_level::AdmittedImage,
 }
 
 /// The last crash or refused start of a deployment that still has instances
@@ -842,6 +879,7 @@ impl From<DeploymentRow> for Deployment {
     fn from(row: DeploymentRow) -> Self {
         let id = row.id;
         Deployment {
+            admitted_image: Default::default(),
             id: id.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1007,6 +1045,19 @@ where
         .await?;
 
     Ok(rows.into_iter().map(Deployment::from).collect())
+}
+
+/// The ids of every deployment of `runtime` the database still holds,
+/// deleted ones included: a runtime matching what it finds on the host to the
+/// deployments it may belong to.
+pub(crate) async fn ids_by_runtime(
+    pool: &SqlitePool,
+    runtime: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM deployment WHERE runtime = ? ORDER BY rowid")
+        .bind(runtime)
+        .fetch_all(pool)
+        .await
 }
 
 pub(crate) async fn find(pool: &SqlitePool, id: &str) -> Result<Option<Deployment>, sqlx::Error> {
@@ -1589,6 +1640,7 @@ mod tests {
 
     fn worker(id: &str, restart_count: u32) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: chrono::Utc::now().to_string(),
             updated_at: None,

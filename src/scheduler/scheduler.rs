@@ -2010,6 +2010,21 @@ pub(crate) async fn schedule(
                 }
             };
 
+            // What a VM may boot on, decided now and checked by the runtime
+            // against the very file it opens: a link swapped since cannot
+            // make it boot on another one.
+            if matches!(resolved.runtime.as_str(), "cloud-hypervisor" | "firecracker") {
+                let level = security_levels
+                    .get(&resolved.namespace)
+                    .copied()
+                    .unwrap_or(config.server.admission.default_level);
+                resolved.admitted_image = crate::models::security_level::AdmittedImage::decide(
+                    &resolved,
+                    level,
+                    &config.server.admission.allowed_image_paths,
+                );
+            }
+
             // Resolve config.image_pull_secret into inline credentials before
             // the runtime pulls. The message names only the secret, never its
             // value.
@@ -2316,6 +2331,7 @@ mod tests {
 
     fn child_with_health_checks(id: &str, hcs: Vec<HealthCheck>) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             // Match how Ring actually stores timestamps (`Utc::now().to_string()`),
             // not RFC3339 — the deadline parser must handle this exact format.
@@ -3248,6 +3264,7 @@ mod tests {
             restart_interval: Some(restart_interval.to_string()),
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         deployment
     }

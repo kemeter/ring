@@ -12,6 +12,11 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 
+/// How long a stop waits on a VMM's API to shut the guest down before
+/// killing the process. A VMM that accepts the request and never answers would
+/// otherwise hold the stop until the pass's timeout drops it, every pass.
+pub(crate) const GRACEFUL_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VmExit {
     /// `None` when the process could not be waited on.

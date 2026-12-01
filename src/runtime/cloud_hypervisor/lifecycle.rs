@@ -6,6 +6,7 @@ use crate::config::config::get_config_dir;
 use crate::config::server::CloudHypervisorConfig;
 use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::host_net::cid_for_instance;
+use crate::hypervisor::image::VmImage;
 use crate::hypervisor::instance_driver::{InstanceDriver, Observation};
 use crate::hypervisor::lifecycle_trait::{Log, RuntimeLifecycle, classify_log, extract_date};
 use crate::hypervisor::port_forwarder::{self, PortForwarder};
@@ -116,6 +117,84 @@ fn split_instance_file(name: &str) -> Option<(&str, &str)> {
     (dot > 0).then(|| name.split_at(dot))
 }
 
+/// The suffix of the files [`write_new_file`] stages content in.
+const STAGING_SUFFIX: &str = ".tmp";
+
+/// A staging file of its own for one [`write_new_file`] of `path`:
+/// `<path>.<uuid>.tmp`.
+fn new_file_staging(path: &Path) -> PathBuf {
+    let mut staging = path.as_os_str().to_os_string();
+    staging.push(format!(
+        ".{}{STAGING_SUFFIX}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    PathBuf::from(staging)
+}
+
+/// Remove what [`write_new_file`] of `path` left after a crash: its staging
+/// files, and the fixed `<path>.tmp` an earlier Ring staged in.
+async fn remove_new_file_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let _ = tokio::fs::remove_file(dir.join(format!("{name}{STAGING_SUFFIX}"))).await;
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        if file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(STAGING_SUFFIX))
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
+/// Create `path` holding `content`, whole or not at all, and never over an
+/// existing file (`AlreadyExists`): the content is written and synced under
+/// another name first, then linked to `path`, so a crash never leaves it
+/// empty or cut short. The staging file is created anew under a name of its
+/// own, never opened as it exists: one a crash left linked to a published
+/// file would otherwise write through to it, and two writers would share it.
+/// Fails when the directory cannot be synced, as the new name may then not
+/// last.
+fn write_new_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let staging = new_file_staging(path);
+    let created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging);
+    let written = created
+        .and_then(|mut file| {
+            let written = file.write_all(content).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = std::fs::remove_file(&staging);
+            }
+            written
+        })
+        .and_then(|()| {
+            let linked = std::fs::hard_link(&staging, path);
+            let _ = std::fs::remove_file(&staging);
+            linked
+        });
+    written?;
+    // The new name lasts once the directory is synced too.
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir).and_then(|dir| dir.sync_all())?;
+    }
+    Ok(())
+}
+
 /// Disks are always raw images, said explicitly: left to autodetection, Cloud
 /// Hypervisor would open a QCOW2 image, and the backing file it names,
 /// wherever that lies on the host.
@@ -140,6 +219,13 @@ pub struct CloudHypervisorLifecycle {
     pids: Mutex<HashMap<String, InstanceProcessInfo>>,
     /// How each cloud-hypervisor process this server spawned exited.
     exits: VmExits,
+    /// Starts under way, to tell one cut short from an instance.
+    starts: crate::hypervisor::starts::Starts,
+    /// Whether an adoption pass of the instances started before owner files
+    /// completed (see [`Self::adopt_ownerless_instances`]).
+    adopted: std::sync::atomic::AtomicBool,
+    /// One adoption pass at a time.
+    adoption: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +242,9 @@ impl CloudHypervisorLifecycle {
             port_forwarders: Mutex::new(HashMap::new()),
             pids: Mutex::new(HashMap::new()),
             exits: VmExits::default(),
+            starts: Default::default(),
+            adopted: Default::default(),
+            adoption: Default::default(),
         }
     }
 
@@ -227,6 +316,206 @@ impl CloudHypervisorLifecycle {
         format!("ch-{}-", &deployment_id[..8.min(deployment_id.len())])
     }
 
+    /// `<instance>.owner`, holding the full id of the deployment the instance
+    /// belongs to. An instance id only carries the first 8 characters of it,
+    /// to keep socket paths short, and two deployments can share those.
+    fn owner_path(&self, instance_id: &str) -> PathBuf {
+        PathBuf::from(&self.config.socket_dir).join(format!("{}.owner", instance_id))
+    }
+
+    /// `<instance>.owner-ambiguous`, listing the deployments an instance
+    /// started before owner files could belong to, when there were several.
+    /// Kept so the instance is never given to one of them later, once the
+    /// others are purged from the database: only an operator decides.
+    fn ambiguity_path(&self, instance_id: &str) -> PathBuf {
+        PathBuf::from(&self.config.socket_dir).join(format!("{}.owner-ambiguous", instance_id))
+    }
+
+    /// The deployment an instance belongs to, as its owner file says, trimmed
+    /// of surrounding whitespace (an operator's editor adds a newline). None
+    /// for an instance without one (started before owner files); an error
+    /// when the file cannot be read or is empty, which says nothing of whose
+    /// it is.
+    async fn owner_of(&self, instance_id: &str) -> std::io::Result<Option<String>> {
+        let path = self.owner_path(instance_id);
+        match tokio::fs::read_to_string(&path).await {
+            Ok(owner) if owner.trim().is_empty() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} names no deployment", path.display()),
+            )),
+            Ok(owner) => Ok(Some(owner.trim().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write the owner file of a new instance, before anything else of it
+    /// exists, so no file of the instance is ever without an owner. Fails if
+    /// the instance already has one. The file appears whole or not at all: a
+    /// partial id, after a crash, would name no deployment.
+    fn claim(&self, instance_id: &str, deployment_id: &str) -> std::io::Result<()> {
+        crate::runtime::config_files::create_private_dir(Path::new(&self.config.socket_dir))?;
+        write_new_file(&self.owner_path(instance_id), deployment_id.as_bytes())
+    }
+
+    /// Whether an instance belongs to a deployment: its owner file names the
+    /// deployment. Never by the id prefix alone, which another deployment can
+    /// share. An instance started before owner files gets one at startup (see
+    /// [`Self::adopt_ownerless_instances`]).
+    async fn belongs_to(&self, instance_id: &str, deployment_id: &str) -> std::io::Result<bool> {
+        Ok(self.owner_of(instance_id).await?.as_deref() == Some(deployment_id))
+    }
+
+    /// [`Self::adopt_ownerless_instances`], with the deployments of the
+    /// database. Whether the pass completed.
+    pub(crate) async fn adopt_ownerless_instances_from(&self, pool: &sqlx::SqlitePool) -> bool {
+        match crate::models::deployments::ids_by_runtime(pool, "cloud-hypervisor").await {
+            Ok(ids) => self.adopt_ownerless_instances(&ids).await,
+            Err(e) => {
+                warn!("cannot load the Cloud Hypervisor deployments: {}", e);
+                false
+            }
+        }
+    }
+
+    /// Give an owner file to each instance started by a Ring without them,
+    /// before the first reconcile pass: the deployment it belongs to is the
+    /// only one, among `deployment_ids` (every Cloud Hypervisor deployment
+    /// the database holds, deleted ones included), whose id starts with the 8
+    /// characters its instance id carries. An instance two deployments could
+    /// own is left alone for good, with a warning and a record of the
+    /// candidates (see [`Self::ambiguity_path`]): guessing would hand a VM to
+    /// the wrong deployment, which could stop it or count it as its replica.
+    ///
+    /// Returns whether the pass completed. Until one does, an instance without
+    /// an owner fails the observation of the deployments of its prefix (see
+    /// [`Self::instance_ids`]), which would otherwise start a duplicate of it.
+    pub(crate) async fn adopt_ownerless_instances(&self, deployment_ids: &[String]) -> bool {
+        let _pass = self.adoption.lock().await;
+        let complete = self.adoption_pass(deployment_ids).await;
+        if complete {
+            self.adopted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        complete
+    }
+
+    async fn adoption_pass(&self, deployment_ids: &[String]) -> bool {
+        let mut complete = true;
+        let mut ids: Vec<String> = Vec::new();
+        let mut entries = match tokio::fs::read_dir(&self.config.socket_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e) => {
+                warn!("cannot list {}: {}", self.config.socket_dir, e);
+                return false;
+            }
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("cannot list {}: {}", self.config.socket_dir, e);
+                    return false;
+                }
+            };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some((id, _)) = split_instance_file(&name)
+                && id.starts_with("ch-")
+                && !ids.iter().any(|known| known == id)
+            {
+                ids.push(id.to_string());
+            }
+        }
+        for instance_id in ids {
+            match self.owner_of(&instance_id).await {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(e) => {
+                    warn!("cannot read the owner of {}: {}", instance_id, e);
+                    complete = false;
+                    continue;
+                }
+            }
+            match self.recorded_ambiguity(&instance_id).await {
+                Ok(Some(candidates)) => {
+                    self.warn_ambiguous(&instance_id, &candidates);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(
+                        "cannot read {}: {}",
+                        self.ambiguity_path(&instance_id).display(),
+                        e
+                    );
+                    complete = false;
+                    continue;
+                }
+            }
+            let owners: Vec<&String> = deployment_ids
+                .iter()
+                .filter(|id| instance_id.starts_with(&Self::deployment_prefix(id)))
+                .collect();
+            match owners.as_slice() {
+                [owner] => match self.claim(&instance_id, owner) {
+                    Ok(()) => info!("{} recorded as an instance of {}", instance_id, owner),
+                    // Claimed meanwhile: it has an owner.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        warn!("cannot record the owner of {}: {}", instance_id, e);
+                        complete = false;
+                    }
+                },
+                [] => debug!("{} belongs to no known deployment", instance_id),
+                _ => {
+                    let candidates: Vec<String> = owners.into_iter().cloned().collect();
+                    let record = format!("{}\n", candidates.join("\n"));
+                    match write_new_file(&self.ambiguity_path(&instance_id), record.as_bytes()) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            warn!(
+                                "cannot record that {} has several possible owners: {}",
+                                instance_id, e
+                            );
+                            complete = false;
+                        }
+                    }
+                    self.warn_ambiguous(&instance_id, &candidates);
+                }
+            }
+        }
+        complete
+    }
+
+    /// The candidates recorded for an instance several deployments could own.
+    async fn recorded_ambiguity(&self, instance_id: &str) -> std::io::Result<Option<Vec<String>>> {
+        match tokio::fs::read_to_string(self.ambiguity_path(instance_id)).await {
+            Ok(record) => Ok(Some(
+                record
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn warn_ambiguous(&self, instance_id: &str, candidates: &[String]) {
+        warn!(
+            "{} could belong to any of the deployments {:?}, which share its id prefix: \
+             left alone; write the right deployment id to {} to give it to one",
+            instance_id,
+            candidates,
+            self.owner_path(instance_id).display()
+        );
+    }
+
     /// The file name of the cloud-hypervisor binary, as a process started from
     /// it shows in its command line.
     fn binary_name(&self) -> &str {
@@ -261,6 +550,22 @@ impl CloudHypervisorLifecycle {
                 Some((id, ".sock")) if id.starts_with(&prefix) => id.to_string(),
                 _ => continue,
             };
+            match self.belongs_to(&instance_id, deployment_id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    warn!("cannot read the owner of {}: {}", instance_id, e);
+                    continue;
+                }
+            }
+            // Not a VM until its start finishes.
+            if self.starts.under_way(&instance_id)
+                || self
+                    .starts
+                    .abandoned(Path::new(&self.config.socket_dir), &instance_id)
+            {
+                continue;
+            }
             let socket_str = match entry.path().to_str() {
                 Some(s) => s.to_string(),
                 None => continue,
@@ -450,12 +755,11 @@ impl CloudHypervisorLifecycle {
         crate::runtime::config_files::create_private_dir(Path::new(&self.config.socket_dir))
             .map_err(RuntimeError::Io)?;
 
-        // Permanent: missing VM image. The operator must fix the deployment.
-        let base_image = PathBuf::from(&deployment.image);
-        if !base_image.exists() {
-            return Err(RuntimeError::ImageNotFound(deployment.image.clone()));
-        }
-        crate::hypervisor::persistent_disk::check_bootable(&base_image)?;
+        // Opened once and checked against what admission allowed: everything
+        // below reads the image through this open file, never by its path
+        // again (see `VmImage`). Permanent when missing: the operator must fix
+        // the deployment.
+        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
 
         // Pre-check every published port before doing any expensive work
         // (image copy, virtiofsd spawn, VM boot). Mirrors docker compose's
@@ -491,29 +795,18 @@ impl CloudHypervisorLifecycle {
             .config
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
-        if persistent {
-            // The VM boots on the image itself, through a link that teardown
-            // removes without touching the disk.
-            crate::hypervisor::persistent_disk::attach(&base_image, &instance_image, ".raw")?;
-        } else if !instance_image.exists() {
-            let output = Command::new("cp")
-                .args([
-                    "--sparse=always",
-                    Self::path_str(&base_image)?,
-                    Self::path_str(&instance_image)?,
-                ])
-                .output()
-                .await
-                .map_err(RuntimeError::Io)?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(RuntimeError::VmStartFailed(format!(
-                    "Failed to copy VM image: {}",
-                    stderr
-                )));
+        let disk_path = if persistent {
+            // The VM boots on the image itself, which it inherits open. The
+            // link records which instance holds the disk; teardown removes it
+            // without touching the disk.
+            crate::hypervisor::persistent_disk::attach(&image, &instance_image, ".raw")?;
+            image.inherited_path()
+        } else {
+            if !instance_image.exists() {
+                image.copy_to(&instance_image).await?;
             }
-        }
+            Self::path_str(&instance_image)?.to_string()
+        };
 
         // Parse resource limits
         let (vcpus, memory_mb) = parse_resources(deployment);
@@ -526,6 +819,9 @@ impl CloudHypervisorLifecycle {
         if let Some(seccomp) = &self.config.seccomp {
             command.arg("--seccomp").arg(seccomp);
         }
+        if persistent {
+            image.pass_to(&mut command);
+        }
         let mut child = command
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -534,6 +830,9 @@ impl CloudHypervisorLifecycle {
                 RuntimeError::VmStartFailed(format!("Failed to start cloud-hypervisor: {}", e))
             })?;
 
+        // The VMM holds the image now if it boots on it, and a copy is made:
+        // Ring's own descriptor is not kept through the rest of the boot.
+        drop(image);
         if let Some(pid) = child.id()
             && let Ok(mut map) = self.pids.lock()
         {
@@ -688,7 +987,7 @@ impl CloudHypervisorLifecycle {
         // vars, virtio-fs mounts, a static network config) and on every boot
         // of a persistent disk (see `seed_needed`).
         let mut disks = vec![DiskConfig {
-            path: Self::path_str(&instance_image)?.to_string(),
+            path: disk_path,
             readonly: Some(false),
             image_type: Some(RAW_IMAGE.to_string()),
         }];
@@ -836,13 +1135,18 @@ impl CloudHypervisorLifecycle {
         // Vec; on early return its Drop kills any socat we already spawned.
         if let Some(net) = &net_alloc {
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
-            for p in &deployment.ports {
+            for (i, p) in deployment.ports.iter().enumerate() {
                 match port_forwarder::spawn_forwarder(
                     &net.guest_ip,
                     p.published,
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {
@@ -887,13 +1191,20 @@ impl CloudHypervisorLifecycle {
 
         if socket.exists() {
             let client = CloudHypervisorClient::new(socket_str);
+            // Bounded: a VMM that never answers would hold the stop past the
+            // pass's timeout, every pass, and never reach the kill below.
+            let timeout = crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT;
 
-            if let Err(e) = client.shutdown_vm().await {
-                warn!("Failed to shutdown VM {}: {}", instance_id, e);
+            match tokio::time::timeout(timeout, client.shutdown_vm()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Failed to shutdown VM {}: {}", instance_id, e),
+                Err(_) => warn!("VM {} did not answer its shutdown request", instance_id),
             }
 
-            if let Err(e) = client.delete_vm().await {
-                warn!("Failed to delete VM {}: {}", instance_id, e);
+            match tokio::time::timeout(timeout, client.delete_vm()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!("Failed to delete VM {}: {}", instance_id, e),
+                Err(_) => warn!("VM {} did not answer its delete request", instance_id),
             }
 
             if let Err(e) = tokio::fs::remove_file(&socket).await {
@@ -913,7 +1224,16 @@ impl CloudHypervisorLifecycle {
             vm_exits::kill_vmm(pid).await;
         }
 
-        self.cleanup_instance_artifacts(instance_id).await;
+        // Also kills the forwarders a crashed server spawned for this
+        // instance, which would hold the published ports. One that may still
+        // run keeps the instance, and its network slot, for a later pass.
+        if let Err(e) = self.cleanup_instance_artifacts(instance_id).await {
+            warn!(
+                "cannot stop the helpers of {}, kept for a later pass: {}",
+                instance_id, e
+            );
+            return false;
+        }
         crate::hypervisor::net_slots::slots().release(instance_id);
 
         info!("Cloud Hypervisor VM {} stopped", instance_id);
@@ -924,8 +1244,8 @@ impl CloudHypervisorLifecycle {
     /// no live VM (per-instance disks, console logs, share dirs, etc.).
     /// Used when CH exited on its own and we have no specific instance_id
     /// to target — typical for `kind: job` after the guest powered off.
-    /// The deployment-id prefix narrows the scan so sibling deployments are
-    /// not touched.
+    /// Only the deployment's own instances are touched: those its owner files
+    /// name.
     async fn cleanup_orphaned_artifacts(&self, deployment_id: &str) {
         let prefix = Self::deployment_prefix(deployment_id);
         let mut entries = match tokio::fs::read_dir(&self.config.socket_dir).await {
@@ -946,7 +1266,21 @@ impl CloudHypervisorLifecycle {
             }
         }
         for instance_id in seen_ids {
-            self.cleanup_instance_artifacts(&instance_id).await;
+            match self.belongs_to(&instance_id, deployment_id).await {
+                Ok(true) => {
+                    if let Err(e) = self.cleanup_instance_artifacts(&instance_id).await {
+                        warn!(
+                            "cannot stop the helpers of {}, kept for a later pass: {}",
+                            instance_id, e
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => warn!(
+                    "cannot read the owner of {}, left in place: {}",
+                    instance_id, e
+                ),
+            }
         }
     }
 
@@ -955,7 +1289,19 @@ impl CloudHypervisorLifecycle {
     /// `stop_vm` (after the CH API shutdown) and on its own when CH has
     /// already exited (e.g. `kind: job` guest powered off and took the
     /// process down with it).
-    async fn cleanup_instance_artifacts(&self, instance_id: &str) {
+    ///
+    /// Fails, removing nothing, when a helper a crashed server spawned may
+    /// still run: the instance stays on disk, found by the next pass, which
+    /// tries again, instead of releasing a network slot and a published port
+    /// the helper still holds.
+    async fn cleanup_instance_artifacts(&self, instance_id: &str) -> std::io::Result<()> {
+        // The helpers a crashed server spawned (virtiofsd, socat), which no
+        // guard in the maps owns: only those it recorded.
+        crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
+        )?;
         let instance_image = self.instance_image_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&instance_image).await {
             debug!(
@@ -963,6 +1309,15 @@ impl CloudHypervisorLifecycle {
                 instance_image, e
             );
         }
+
+        // What a copy cut short by a crash left.
+        let _ =
+            tokio::fs::remove_file(crate::hypervisor::image::partial_path(&instance_image)).await;
+        let _ = tokio::fs::remove_file(crate::hypervisor::persistent_disk::record_path(
+            &instance_image,
+            ".raw",
+        ))
+        .await;
 
         let cidata_iso = self.cidata_iso_path(instance_id);
         if let Err(e) = tokio::fs::remove_file(&cidata_iso).await {
@@ -1014,28 +1369,81 @@ impl CloudHypervisorLifecycle {
         if let Err(e) = tokio::fs::remove_dir_all(&share_dir).await {
             debug!("Failed to remove share dir {:?}: {}", share_dir, e);
         }
+
+        crate::hypervisor::starts::Starts::remove_marker(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
+        let _ = tokio::fs::remove_file(self.ambiguity_path(instance_id)).await;
+        remove_new_file_leftovers(&self.ambiguity_path(instance_id)).await;
+        remove_new_file_leftovers(&self.owner_path(instance_id)).await;
+        // Last, so every other file of the instance always has an owner.
+        let _ = tokio::fs::remove_file(self.owner_path(instance_id)).await;
+        Ok(())
     }
 
     /// Instance ids of a deployment, read from disk: every instance keeps its
-    /// disk image until it is removed, whether its VM still runs or not.
-    async fn instance_ids(&self, deployment_id: &str) -> Vec<String> {
+    /// disk image until it is removed, whether its VM still runs or not. Only
+    /// the deployment's own (see [`Self::belongs_to`]). Fails when the
+    /// directory or an owner file cannot be read, and on an instance of the
+    /// deployment's prefix without an owner while adoption has not completed:
+    /// leaving it out would read as a missing replica, and another would be
+    /// started.
+    async fn instance_ids(&self, deployment_id: &str) -> std::io::Result<Vec<String>> {
+        // Read before the owners are: an adoption completing during the scan
+        // may have claimed an instance after its owner was read as missing,
+        // which leaves it out of the scan all the same.
+        let adopted = self.adopted.load(std::sync::atomic::Ordering::SeqCst);
+        self.instance_ids_once_adopted(deployment_id, adopted).await
+    }
+
+    /// [`Self::instance_ids`], with `adopted` telling whether adoption had
+    /// completed before the scan began.
+    async fn instance_ids_once_adopted(
+        &self,
+        deployment_id: &str,
+        adopted: bool,
+    ) -> std::io::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for id in self.prefixed_instance_ids(deployment_id).await? {
+            match self.owner_of(&id).await? {
+                Some(owner) if owner == deployment_id => ids.push(id),
+                Some(_) => {}
+                None if adopted || self.recorded_ambiguity(&id).await?.is_some() => {}
+                None => {
+                    return Err(std::io::Error::other(format!(
+                        "{id} has no owner yet, and may be an instance of {deployment_id}: \
+                         waiting for the adoption of instances started before owner files"
+                    )));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Ids of the instances whose id carries the deployment's prefix, whoever
+    /// they belong to. Fails when the directory cannot be listed whole.
+    async fn prefixed_instance_ids(&self, deployment_id: &str) -> std::io::Result<Vec<String>> {
         let prefix = Self::deployment_prefix(deployment_id);
         let mut ids = Vec::new();
-        let Ok(mut entries) = tokio::fs::read_dir(&self.config.socket_dir).await else {
-            return ids;
+        let mut entries = match tokio::fs::read_dir(&self.config.socket_dir).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+            Err(e) => return Err(e),
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.starts_with(&prefix) {
                 continue;
             }
-            if let Some((id, ".raw" | ".sock")) = split_instance_file(&name)
+            if let Some((id, ".raw" | ".sock" | crate::hypervisor::starts::MARKER_SUFFIX)) =
+                split_instance_file(&name)
                 && !ids.iter().any(|known| known == id)
             {
                 ids.push(id.to_string());
             }
         }
-        ids
+        Ok(ids)
     }
 
     /// Whether the VM of an instance still runs, and how it ended otherwise.
@@ -1093,12 +1501,34 @@ enum VmState {
 #[async_trait]
 impl InstanceDriver for CloudHypervisorLifecycle {
     async fn observe(&self, deployment: &Deployment) -> Result<Observation, RuntimeError> {
-        let ids = self.instance_ids(&deployment.id).await;
-        self.exits
-            .retain_known(&Self::deployment_prefix(&deployment.id), &ids);
+        // How a VM ended is forgotten once its files are gone, and only then:
+        // an instance of another deployment sharing the prefix keeps its own.
+        self.exits.retain_known(
+            &Self::deployment_prefix(&deployment.id),
+            &self
+                .prefixed_instance_ids(&deployment.id)
+                .await
+                .map_err(RuntimeError::Io)?,
+        );
+        let ids = self
+            .instance_ids(&deployment.id)
+            .await
+            .map_err(RuntimeError::Io)?;
 
+        let socket_dir = PathBuf::from(&self.config.socket_dir);
         let mut observation = Observation::default();
         for instance_id in ids {
+            // Not an instance yet.
+            if self.starts.under_way(&instance_id) {
+                continue;
+            }
+            // A start cut short (its pass timed out, or Ring stopped): what it
+            // spawned goes, rather than counting as a replica or an exit.
+            if self.starts.abandoned(&socket_dir, &instance_id) {
+                warn!("removing {}, whose start never finished", instance_id);
+                self.stop_vm(&instance_id).await;
+                continue;
+            }
             match self.instance_state(&instance_id).await {
                 VmState::Alive => observation.running.push(instance_id),
                 VmState::Ended {
@@ -1133,14 +1563,36 @@ impl InstanceDriver for CloudHypervisorLifecycle {
             &deployment.id[..8.min(deployment.id.len())],
             tiny_id()
         );
+        self.claim(&instance_id, &deployment.id)
+            .map_err(RuntimeError::Io)?;
+        let start = match self
+            .starts
+            .begin(Path::new(&self.config.socket_dir), &instance_id)
+        {
+            Ok(start) => start,
+            Err(e) => {
+                self.stop_vm(&instance_id).await;
+                return Err(RuntimeError::Io(e));
+            }
+        };
         match self
             .start_vm_process(&instance_id, deployment, resolved_mounts)
             .await
         {
-            Ok(()) => {
-                deployment.instances.push(instance_id);
-                Ok(())
-            }
+            Ok(()) => match start.succeeded() {
+                Ok(()) => {
+                    deployment.instances.push(instance_id);
+                    Ok(())
+                }
+                // The marker stays: the next pass would stop the VM as an
+                // abandoned start. Stopped now, and reported as failed.
+                Err(e) => {
+                    self.stop_vm(&instance_id).await;
+                    Err(RuntimeError::VmStartFailed(format!(
+                        "{instance_id} booted, but its start marker could not be removed: {e}"
+                    )))
+                }
+            },
             Err(e) => {
                 // Whatever the failed start left behind (disk copy, socket)
                 // would otherwise be reported as an instance that ended.
@@ -1167,14 +1619,21 @@ impl InstanceDriver for CloudHypervisorLifecycle {
     }
 
     async fn teardown(&self, deployment: &mut Deployment) -> Result<(), RuntimeError> {
-        for instance_id in self.instance_ids(&deployment.id).await {
+        for instance_id in self
+            .instance_ids(&deployment.id)
+            .await
+            .map_err(RuntimeError::Io)?
+        {
             if !self.stop_vm(&instance_id).await {
                 warn!("Failed to stop VM {} during deletion", instance_id);
             }
         }
         self.cleanup_orphaned_artifacts(&deployment.id).await;
         // What survived a failed stop keeps the deployment for a later pass.
-        deployment.instances = self.instance_ids(&deployment.id).await;
+        deployment.instances = self
+            .instance_ids(&deployment.id)
+            .await
+            .map_err(RuntimeError::Io)?;
         Ok(())
     }
 }
@@ -1514,6 +1973,7 @@ mod tests {
     #[test]
     fn parse_resources_defaults() {
         let deployment = Deployment {
+            admitted_image: Default::default(),
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1555,6 +2015,7 @@ mod tests {
     #[test]
     fn parse_resources_with_limits() {
         let deployment = Deployment {
+            admitted_image: Default::default(),
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1615,6 +2076,12 @@ mod tests {
         let socket_dir =
             std::env::temp_dir().join(format!("ring-ch-virtiofs-{}-{}", std::process::id(), nanos));
         std::fs::create_dir_all(&socket_dir).unwrap();
+        lifecycle_in(&socket_dir)
+    }
+
+    /// A lifecycle on an existing socket directory, as a restarted server.
+    fn lifecycle_in(socket_dir: &Path) -> (CloudHypervisorLifecycle, PathBuf) {
+        let socket_dir = socket_dir.to_path_buf();
         let cfg = CloudHypervisorRuntimeConfig {
             binary_path: "cloud-hypervisor".to_string(),
             firmware_path: "/tmp/fake-fw".to_string(),
@@ -1760,6 +2227,7 @@ mod tests {
 
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1794,8 +2262,81 @@ mod tests {
         }
     }
 
+    /// A VMM that never serves its API: a start on it waits for its socket.
+    fn silent_vmm(dir: &Path) -> String {
+        let path = dir.join("silent-vmm");
+        crate::fixtures::write_executable(&path, "#!/bin/sh\nexec sleep 30\n");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Whether `pid` is gone, or a zombie waiting to be reaped.
+    fn process_gone(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(true)
+    }
+
     fn touch(dir: &Path, name: &str) {
         std::fs::write(dir.join(name), b"").unwrap();
+    }
+
+    fn own(dir: &Path, instance_id: &str, deployment_id: &str) {
+        std::fs::write(dir.join(format!("{instance_id}.owner")), deployment_id).unwrap();
+    }
+
+    /// An adoption that completes while a scan runs may have claimed an
+    /// instance the scan already read as ownerless: a scan that began before
+    /// adoption completed fails, whatever the flag says once it ends.
+    #[tokio::test]
+    async fn a_scan_begun_before_adoption_completed_fails_on_an_ownerless_instance() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-old.raw");
+        lc.adopted.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            lc.instance_ids_once_adopted("abcdef12-aaaa", false)
+                .await
+                .is_err()
+        );
+        assert!(lc.instance_ids("abcdef12-aaaa").await.unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A staging file an earlier crash left linked to a published owner is
+    /// never opened: a losing claim cannot write through it, and the owner
+    /// stays the winner's. The claim leaves no staging file of its own, and
+    /// the instance's cleanup removes the leftover.
+    #[tokio::test]
+    async fn a_losing_claim_never_writes_through_a_leftover_staging_file() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let id = "ch-abcdef12-link";
+        own(&dir, id, "abcdef12-aaaa");
+        let owner = lc.owner_path(id);
+        let leftover = dir.join(format!("{id}.owner.tmp"));
+        std::fs::hard_link(&owner, &leftover).unwrap();
+
+        let err = lc.claim(id, "abcdef12-bbbb").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "abcdef12-aaaa");
+        let staged = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(STAGING_SUFFIX))
+                .count()
+        };
+        assert_eq!(staged(&dir), 1, "only the leftover is left");
+
+        std::fs::write(new_file_staging(&owner), "").unwrap();
+        lc.cleanup_instance_artifacts(id).await.unwrap();
+        assert_eq!(staged(&dir), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Instances are read from their disk image, or their socket alone, and a
@@ -1806,11 +2347,284 @@ mod tests {
         touch(&dir, "ch-job1234--aaaa.raw");
         touch(&dir, "ch-job1234--aaaa.sock");
         touch(&dir, "ch-job1234--aaaa.console.log");
+        own(&dir, "ch-job1234--aaaa", "job1234-5678");
         touch(&dir, "ch-job1234--bbbb.sock");
+        own(&dir, "ch-job1234--bbbb", "job1234-5678");
         touch(&dir, "ch-other00-cccc.raw");
-        let mut ids = lc.instance_ids("job1234-5678").await;
+        own(&dir, "ch-other00-cccc", "other000-0000");
+        let mut ids = lc.instance_ids("job1234-5678").await.unwrap();
         ids.sort();
         assert_eq!(ids, vec!["ch-job1234--aaaa", "ch-job1234--bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two deployments whose ids share their first 8 characters share the
+    /// prefix of their instance ids: each still finds only its own instances,
+    /// and a teardown of one leaves the other's files alone.
+    #[tokio::test]
+    async fn deployments_sharing_an_id_prefix_never_see_each_others_instances() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let (a, b) = ("abcdef12-aaaa", "abcdef12-bbbb");
+        touch(&dir, "ch-abcdef12-aaaa.raw");
+        touch(&dir, "ch-abcdef12-aaaa.sock");
+        own(&dir, "ch-abcdef12-aaaa", a);
+        touch(&dir, "ch-abcdef12-bbbb.raw");
+        touch(&dir, "ch-abcdef12-bbbb.console.log");
+        own(&dir, "ch-abcdef12-bbbb", b);
+
+        assert_eq!(lc.instance_ids(a).await.unwrap(), vec!["ch-abcdef12-aaaa"]);
+        assert_eq!(lc.instance_ids(b).await.unwrap(), vec!["ch-abcdef12-bbbb"]);
+        // Not connected to a VM: an unanswered socket is never asked.
+        assert!(lc.scan_instances(b, &[]).await.is_empty());
+
+        let mut deployment = job_deployment(DeploymentStatus::Deleted);
+        deployment.id = a.to_string();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert!(!dir.join("ch-abcdef12-aaaa.raw").exists());
+        assert!(dir.join("ch-abcdef12-bbbb.raw").exists());
+        assert!(dir.join("ch-abcdef12-bbbb.console.log").exists());
+        assert_eq!(lc.instance_ids(b).await.unwrap(), vec!["ch-abcdef12-bbbb"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A helper record that cannot be read may name a forwarder still holding
+    /// a published port: the stop fails, and the instance stays on disk for
+    /// the teardown's next pass instead of being reported gone.
+    #[tokio::test]
+    async fn a_helper_that_may_still_run_keeps_its_instance() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let id = "ch-abcdef12-held";
+        touch(&dir, &format!("{id}.raw"));
+        own(&dir, id, "abcdef12-aaaa");
+        // A directory in place of the record: it cannot be read.
+        std::fs::create_dir(dir.join(format!("{id}.forward-0.helper"))).unwrap();
+
+        let mut deployment = job_deployment(DeploymentStatus::Deleted);
+        deployment.id = "abcdef12-aaaa".to_string();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert_eq!(deployment.instances, vec![id.to_string()]);
+        assert!(dir.join(format!("{id}.raw")).exists());
+        assert!(dir.join(format!("{id}.owner")).exists());
+
+        std::fs::remove_dir(dir.join(format!("{id}.forward-0.helper"))).unwrap();
+        lc.teardown(&mut deployment).await.unwrap();
+        assert!(deployment.instances.is_empty());
+        assert!(!dir.join(format!("{id}.raw")).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM whose API accepts a request and never answers: the stop gives up
+    /// on the shutdown and delete requests in bounded time.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_forever_on_a_silent_api() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let socket = lc.socket_path("ch-abcdef12-silent");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let stopped = tokio::time::timeout(
+            crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT * 2
+                + std::time::Duration::from_secs(5),
+            lc.stop_vm("ch-abcdef12-silent"),
+        )
+        .await;
+        held.abort();
+        assert!(stopped.is_ok(), "the stop hung on the silent API");
+        assert!(!socket.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// After an upgrade, the deployments come from the database, which keeps
+    /// no instance list, and the instances started before owner files have
+    /// none. Each goes to the one deployment, deleted or not, whose id starts
+    /// with its prefix; one two deployments could own goes to neither.
+    #[tokio::test]
+    async fn an_instance_from_before_owner_files_goes_to_the_one_deployment_of_its_prefix() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let rows = [
+            ("abcdef12-aaaa", "a", DeploymentStatus::Running),
+            ("12345678-aaaa", "b", DeploymentStatus::Running),
+            ("12345678-bbbb", "c", DeploymentStatus::Deleted),
+            ("feedf00d-aaaa", "d", DeploymentStatus::Deleted),
+        ];
+        for (id, name, status) in rows {
+            let mut deployment = job_deployment(status);
+            deployment.id = id.to_string();
+            deployment.name = name.to_string();
+            crate::models::deployments::create(&pool, &deployment)
+                .await
+                .unwrap();
+        }
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-old1.raw");
+        touch(&dir, "ch-abcdef12-old1.sock");
+        touch(&dir, "ch-12345678-old2.raw");
+        touch(&dir, "ch-feedf00d-old3.raw");
+
+        let ids = crate::models::deployments::ids_by_runtime(&pool, "cloud-hypervisor")
+            .await
+            .unwrap();
+        lc.adopt_ownerless_instances(&ids).await;
+
+        let running = crate::models::deployments::find(&pool, "abcdef12-aaaa")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(running.instances.is_empty(), "the database keeps no list");
+        assert_eq!(
+            lc.instance_ids(&running.id).await.unwrap(),
+            ["ch-abcdef12-old1"]
+        );
+        // A deleted deployment still gets its own, so its teardown removes it.
+        assert_eq!(
+            lc.instance_ids("feedf00d-aaaa").await.unwrap(),
+            ["ch-feedf00d-old3"]
+        );
+        // Two deployments share the prefix: neither takes it.
+        assert!(!dir.join("ch-12345678-old2.owner").exists());
+        assert!(lc.instance_ids("12345678-aaaa").await.unwrap().is_empty());
+        assert!(lc.instance_ids("12345678-bbbb").await.unwrap().is_empty());
+
+        // The deleted one is purged, and Ring restarts: the other is now the
+        // only deployment of the prefix, and still does not take it.
+        sqlx::query("DELETE FROM deployment WHERE id = '12345678-bbbb'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (restarted, _) = lifecycle_in(&dir);
+        assert!(restarted.adopt_ownerless_instances_from(&pool).await);
+        assert!(!dir.join("ch-12345678-old2.owner").exists());
+        assert!(
+            restarted
+                .instance_ids("12345678-aaaa")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ch-12345678-old2.owner-ambiguous")).unwrap(),
+            "12345678-aaaa\n12345678-bbbb\n"
+        );
+
+        // The operator gives it to one, with the newline their editor adds.
+        std::fs::write(dir.join("ch-12345678-old2.owner"), "12345678-aaaa\n").unwrap();
+        assert_eq!(
+            restarted.instance_ids("12345678-aaaa").await.unwrap(),
+            ["ch-12345678-old2"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Until an adoption pass completes, an instance without an owner may be
+    /// any deployment's of its prefix: observing them fails rather than
+    /// starting a duplicate, and a later pass that completes adopts it.
+    #[tokio::test]
+    async fn an_incomplete_adoption_fails_the_observation_until_a_pass_completes() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-old1.raw");
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.id = "abcdef12-aaaa".to_string();
+        // No pass yet: the database could not be read.
+        assert!(lc.observe(&deployment).await.is_err());
+
+        // A pass that does not complete: the owner cannot be read.
+        std::fs::create_dir(dir.join("ch-abcdef12-old1.owner")).unwrap();
+        assert!(
+            !lc.adopt_ownerless_instances(std::slice::from_ref(&deployment.id))
+                .await
+        );
+        // Readable again, but still ownerless while no pass completed.
+        std::fs::remove_dir(dir.join("ch-abcdef12-old1.owner")).unwrap();
+        assert!(lc.observe(&deployment).await.is_err());
+
+        assert!(
+            lc.adopt_ownerless_instances(std::slice::from_ref(&deployment.id))
+                .await
+        );
+        assert_eq!(
+            lc.instance_ids(&deployment.id).await.unwrap(),
+            ["ch-abcdef12-old1"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ch-abcdef12-old1.owner")).unwrap(),
+            "abcdef12-aaaa"
+        );
+        assert!(!dir.join("ch-abcdef12-old1.owner.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A socket directory that cannot be listed fails the observation and
+    /// the adoption pass, instead of reading as no instance at all.
+    #[tokio::test]
+    async fn an_unlistable_socket_directory_fails_the_observation() {
+        let (_, dir) = lifecycle_with_socket_dir();
+        let not_a_dir = dir.join("socket-dir");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        let (lc, _) = lifecycle_in(&not_a_dir);
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.id = "abcdef12-aaaa".to_string();
+        assert!(!lc.adopt_ownerless_instances(&[]).await);
+        assert!(lc.observe(&deployment).await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty owner file names no deployment: it fails the observation
+    /// rather than hiding its instance.
+    #[tokio::test]
+    async fn an_empty_owner_fails_the_observation() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-aaaa.raw");
+        touch(&dir, "ch-abcdef12-aaaa.owner");
+        assert!(!lc.adopt_ownerless_instances(&[]).await);
+        assert!(lc.instance_ids("abcdef12-aaaa").await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An owner file that cannot be read is not taken for "not this
+    /// deployment's": observing fails, rather than reporting a replica missing.
+    #[tokio::test]
+    async fn an_unreadable_owner_fails_the_observation() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        touch(&dir, "ch-abcdef12-aaaa.raw");
+        // A directory in place of the owner file: reading it fails, and not
+        // with "not found".
+        std::fs::create_dir(dir.join("ch-abcdef12-aaaa.owner")).unwrap();
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.id = "abcdef12-aaaa".to_string();
+
+        assert!(lc.observe(&deployment).await.is_err());
+        assert!(lc.instance_ids(&deployment.id).await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A claim never overwrites another owner, and a claimed instance is not
+    /// claimed again.
+    #[tokio::test]
+    async fn a_claim_never_replaces_an_owner() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        lc.claim("ch-abcdef12-aaaa", "abcdef12-aaaa").unwrap();
+        assert!(lc.claim("ch-abcdef12-aaaa", "abcdef12-bbbb").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ch-abcdef12-aaaa.owner")).unwrap(),
+            "abcdef12-aaaa"
+        );
+        lc.adopt_ownerless_instances(&["abcdef12-bbbb".to_string()])
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ch-abcdef12-aaaa.owner")).unwrap(),
+            "abcdef12-aaaa"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1826,6 +2640,9 @@ mod tests {
         touch(&dir, "ch-job1234--lost.raw");
         touch(&dir, "ch-job1234--lost.sock");
         touch(&dir, "ch-job1234--gone.raw");
+        for id in ["done", "live", "lost", "gone"] {
+            own(&dir, &format!("ch-job1234--{id}"), "job1234-5678");
+        }
         lc.exits.watch("ch-job1234--done");
         lc.exits.record(
             "ch-job1234--done",
@@ -1865,7 +2682,53 @@ mod tests {
         let err = lc.start_instance(&mut deployment, &[]).await.unwrap_err();
         assert!(matches!(err, RuntimeError::FirmwareNotFound(_)));
         assert!(deployment.instances.is_empty());
-        assert!(lc.instance_ids(&deployment.id).await.is_empty());
+        assert!(lc.instance_ids(&deployment.id).await.unwrap().is_empty());
+        // Its owner file goes with it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A start cut short, as the apply timeout drops its pass, is no replica
+    /// and no exit: the next observation stops the VMM it spawned and removes
+    /// its files.
+    #[tokio::test]
+    async fn a_start_cut_short_leaves_no_replica_and_its_vmm_goes() {
+        let (_, dir) = lifecycle_with_socket_dir();
+        std::fs::write(dir.join("fw"), b"").unwrap();
+        std::fs::write(dir.join("base.raw"), vec![0u8; 4096]).unwrap();
+        let socket_dir = dir.join("sockets");
+        let lc = CloudHypervisorLifecycle::new(CloudHypervisorRuntimeConfig {
+            binary_path: silent_vmm(&dir),
+            firmware_path: dir.join("fw").to_string_lossy().into_owned(),
+            socket_dir: socket_dir.to_string_lossy().into_owned(),
+            ..CloudHypervisorRuntimeConfig::default()
+        });
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.image = dir.join("base.raw").to_string_lossy().into_owned();
+        deployment.admitted_image = crate::models::security_level::AdmittedImage::Any;
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            lc.start_instance(&mut deployment, &[]),
+        )
+        .await;
+        assert!(cut.is_err(), "the start was meant to be cut short");
+        let ids = lc.instance_ids(&deployment.id).await.unwrap();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let pid = lc.process_info(&ids[0]).expect("the VMM was spawned").pid;
+
+        let observation = lc.observe(&deployment).await.unwrap();
+        assert!(observation.running.is_empty(), "{:?}", observation.running);
+        assert!(observation.terminated.is_empty());
+        assert!(
+            process_gone(pid),
+            "the VMM of the abandoned start still runs"
+        );
+        let left: Vec<_> = std::fs::read_dir(&socket_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

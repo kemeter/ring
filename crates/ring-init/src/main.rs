@@ -137,7 +137,7 @@ fn run() -> Result<(), String> {
         let disk = std::fs::read(device).map_err(|e| format!("cannot read {}: {}", device, e))?;
         let guest = guest_config::parse(&disk)?;
         let root = Path::new("/");
-        guest_config::write_env(root, &guest.env)?;
+        guest_config::write_env(root, &guest.env, &guest.env_units)?;
         guest_config::mount_volumes(root, &guest.mounts, wait_for)?;
         // Not prefixed with "ring-init:", which marks a failure.
         eprintln!(

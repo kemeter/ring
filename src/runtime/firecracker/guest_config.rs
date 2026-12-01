@@ -10,6 +10,9 @@ use crate::models::deployments::{Deployment, EnvValue};
 #[derive(Serialize)]
 struct GuestConfig<'a> {
     env: Vec<(&'a str, &'a str)>,
+    /// The systemd services that get `env`, from `config.environment_units`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    env_units: &'a [String],
     mounts: Vec<Mount<'a>>,
 }
 
@@ -52,8 +55,17 @@ pub(crate) fn disk_content(
         })
         .collect();
 
-    let mut content = serde_json::to_vec(&GuestConfig { env, mounts })
-        .map_err(|e| format!("cannot encode the guest config: {}", e))?;
+    let env_units = deployment
+        .config
+        .as_ref()
+        .map(|c| c.environment_units.as_slice())
+        .unwrap_or_default();
+    let mut content = serde_json::to_vec(&GuestConfig {
+        env,
+        env_units,
+        mounts,
+    })
+    .map_err(|e| format!("cannot encode the guest config: {}", e))?;
     content.resize(content.len().div_ceil(512).max(1) * 512, 0);
     Ok(content)
 }
@@ -102,6 +114,19 @@ mod tests {
                 "mounts": [{"device": "/dev/vdc", "destination": "/data", "read_only": true}]
             })
         );
+    }
+
+    #[test]
+    fn the_disk_names_the_services_that_get_the_env() {
+        let mut deployment = deployment(&[("A", EnvValue::Plain("1".to_string()))]);
+        deployment.config = Some(
+            serde_json::from_value(serde_json::json!({"environment_units": ["app.service"]}))
+                .unwrap(),
+        );
+        let disk = disk_content(&deployment, &[]).unwrap();
+        let end = disk.iter().position(|&b| b == 0).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&disk[..end]).unwrap();
+        assert_eq!(json["env_units"], serde_json::json!(["app.service"]));
     }
 
     #[test]

@@ -407,6 +407,7 @@ mod tests {
         use std::collections::HashMap;
 
         Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: Utc::now().to_string(),
             updated_at: None,

@@ -11,10 +11,16 @@
 //! other link in the socket directory points at it. Disks are compared by what
 //! they are (device and inode, or device number for a block device), not by
 //! path, so a hard link or a second name for a device is still the same disk.
+//!
+//! A link names a path, and the VMM writes the file it opened: renamed, and
+//! another file put at its old path, the disk would no longer be found through
+//! the link. Each instance also records the identity of the disk it opened in
+//! `<instance>.disk-id`, which is what holders are compared by.
 
 use crate::hypervisor::error::RuntimeError;
+use crate::hypervisor::image::VmImage;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What a disk is, whatever path reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,44 +44,74 @@ pub(crate) fn disk_id(path: &Path) -> std::io::Result<DiskId> {
     })
 }
 
-/// Refuse an image a VM cannot boot on before anything reads it: only a
-/// regular file or a block device. A FIFO, a socket or a character device
-/// would block the copy (and the scheduler pass with it) or feed it endless
-/// data.
-pub(crate) fn check_bootable(image: &Path) -> Result<(), RuntimeError> {
-    let file_type = std::fs::metadata(image)
-        .map_err(|e| RuntimeError::ImageNotFound(format!("{}: {e}", image.display())))?
-        .file_type();
-    if file_type.is_file() || file_type.is_block_device() {
-        Ok(())
-    } else {
-        Err(RuntimeError::ImageNotFound(format!(
-            "{}: a VM image must be a regular file or a block device",
-            image.display()
-        )))
+impl DiskId {
+    fn record(&self) -> String {
+        match self {
+            DiskId::File { dev, ino } => format!("file {dev} {ino}"),
+            DiskId::Block { rdev } => format!("block {rdev}"),
+        }
+    }
+
+    fn parse(record: &str) -> Option<Self> {
+        let mut words = record.split_whitespace();
+        let id = match (words.next()?, words.next()?.parse().ok()?) {
+            ("file", dev) => DiskId::File {
+                dev,
+                ino: words.next()?.parse().ok()?,
+            },
+            ("block", rdev) => DiskId::Block { rdev },
+            _ => return None,
+        };
+        words.next().is_none().then_some(id)
     }
 }
 
+/// The suffix of the file recording which disk an instance opened.
+const RECORD_SUFFIX: &str = ".disk-id";
+
+/// `<instance>.disk-id`, for the instance whose disk is `instance_disk`.
+pub(crate) fn record_path(instance_disk: &Path, extension: &str) -> std::path::PathBuf {
+    let name = instance_disk
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let instance = name.strip_suffix(extension).unwrap_or(&name);
+    instance_disk.with_file_name(format!("{instance}{RECORD_SUFFIX}"))
+}
+
 /// Link `instance_disk` (the instance's disk path in the socket directory,
-/// ending in `extension`, such as `.raw`) to `disk`, the deployment's image.
+/// ending in `extension`, such as `.raw`) to `image`, the deployment's image,
+/// opened and checked (see [`VmImage`]). The link records which instance holds
+/// the disk; the VMM itself boots on the open image, not through the link.
 ///
 /// Fails with [`RuntimeError::DiskInUse`] while another instance's link points
-/// at the same disk, and with [`RuntimeError::ImageNotFound`] when the disk is
-/// missing, is not a regular file or block device, or lies in the socket
-/// directory, where Ring keeps (and deletes) its own per-instance files.
+/// at the same disk, and with [`RuntimeError::ImageNotFound`] when the disk
+/// lies in the socket directory, where Ring keeps (and deletes) its own
+/// per-instance files.
 pub(crate) fn attach(
-    disk: &Path,
+    image: &VmImage,
     instance_disk: &Path,
     extension: &str,
 ) -> Result<(), RuntimeError> {
     let dir = instance_disk.parent().unwrap_or(Path::new("."));
-    let (target, id) = resolve(disk, dir)?;
+    let (target, id) = (image.real_path(), image.disk_id());
+    // Another instance's private copy lives there and goes with it.
+    if let Ok(socket_dir) = std::fs::canonicalize(dir)
+        && target.starts_with(&socket_dir)
+    {
+        return Err(RuntimeError::ImageNotFound(format!(
+            "{}: a persistent disk cannot be in Ring's socket directory '{}'",
+            target.display(),
+            socket_dir.display()
+        )));
+    }
 
     // A link this instance already holds (a start retried after the link was
     // made) is reused as long as it still points at the same disk.
+    let record = record_path(instance_disk, extension);
     if let Ok(meta) = std::fs::symlink_metadata(instance_disk) {
         if meta.file_type().is_symlink() && disk_id(instance_disk).ok() == Some(id) {
-            return Ok(());
+            return write_record(&record, id);
         }
         return Err(RuntimeError::VmStartFailed(format!(
             "'{}' already exists and is not a link to '{}'",
@@ -91,38 +127,31 @@ pub(crate) fn attach(
         ));
     }
 
-    std::os::unix::fs::symlink(&target, instance_disk).map_err(RuntimeError::Io)
+    // The record first: a link is never without the identity it stands for.
+    write_record(&record, id)?;
+    std::os::unix::fs::symlink(target, instance_disk).map_err(RuntimeError::Io)
 }
 
-/// The disk's real path and identity, refusing what a VM cannot boot on and
-/// what Ring manages itself.
-fn resolve(disk: &Path, socket_dir: &Path) -> Result<(PathBuf, DiskId), RuntimeError> {
-    let target = std::fs::canonicalize(disk)
-        .map_err(|e| RuntimeError::ImageNotFound(format!("{}: {e}", disk.display())))?;
-    let file_type = std::fs::metadata(&target)
-        .map_err(RuntimeError::Io)?
-        .file_type();
-    if !(file_type.is_file() || file_type.is_block_device()) {
-        return Err(RuntimeError::ImageNotFound(format!(
-            "{}: a persistent disk must be a regular file or a block device",
-            disk.display()
-        )));
-    }
-    // Another instance's private copy lives there and goes with it.
-    if let Ok(socket_dir) = std::fs::canonicalize(socket_dir)
-        && target.starts_with(&socket_dir)
-    {
-        return Err(RuntimeError::ImageNotFound(format!(
-            "{}: a persistent disk cannot be in Ring's socket directory '{}'",
-            disk.display(),
-            socket_dir.display()
-        )));
-    }
-    let id = disk_id(&target).map_err(RuntimeError::Io)?;
-    Ok((target, id))
+/// Write `record` whole or not at all: a record cut short by a crash would
+/// refuse every attachment in the directory (see [`holder`]).
+fn write_record(record: &Path, id: DiskId) -> Result<(), RuntimeError> {
+    let mut temporary = record.as_os_str().to_os_string();
+    temporary.push(".tmp");
+    std::fs::write(&temporary, id.record())
+        .and_then(|()| std::fs::rename(&temporary, record))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporary);
+            RuntimeError::Io(e)
+        })
 }
 
-/// The instance whose link in `dir` reaches the disk `id`, other than `own`.
+/// The instance in `dir` holding the disk `id`, other than `own`: one whose
+/// record names `id` while its link is there, or, without a record (an
+/// instance attached by an earlier Ring), one whose link reaches `id`.
+///
+/// Whatever cannot be inspected (an entry, a record that cannot be read or
+/// parsed) may be a holder of this disk, so it refuses the attachment, naming
+/// what is in the way.
 fn holder(
     dir: &Path,
     id: DiskId,
@@ -134,7 +163,14 @@ fn holder(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(RuntimeError::Io(e)),
     };
-    for entry in entries.flatten() {
+    let unknown = |what: &Path, why: &dyn std::fmt::Display| {
+        RuntimeError::VmStartFailed(format!(
+            "cannot tell whether '{}' holds the disk, so it is not attached: {why}",
+            what.display()
+        ))
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| unknown(dir, &e))?;
         let path = entry.path();
         if path == own {
             continue;
@@ -143,8 +179,20 @@ fn holder(
         let Some(instance) = name.to_str().and_then(|n| n.strip_suffix(extension)) else {
             continue;
         };
-        let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
-        if is_link && disk_id(&path).ok() == Some(id) {
+        let file_type = entry.file_type().map_err(|e| unknown(&path, &e))?;
+        if !file_type.is_symlink() {
+            continue;
+        }
+        let record = record_path(&path, extension);
+        let held = match std::fs::read_to_string(&record) {
+            Ok(content) => Some(
+                DiskId::parse(&content)
+                    .ok_or_else(|| unknown(&record, &"the record is malformed"))?,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => disk_id(&path).ok(),
+            Err(e) => return Err(unknown(&record, &e)),
+        };
+        if held == Some(id) {
             return Ok(Some(instance.to_string()));
         }
     }
@@ -154,6 +202,13 @@ fn holder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::security_level::AdmittedImage;
+    use std::path::PathBuf;
+
+    fn attach_path(disk: &Path, link: &Path, extension: &str) -> Result<(), RuntimeError> {
+        let image = VmImage::open(&disk.to_string_lossy(), &AdmittedImage::Any)?;
+        attach(&image, link, extension)
+    }
 
     struct Scratch(PathBuf);
 
@@ -183,7 +238,7 @@ mod tests {
     fn links_the_instance_disk_to_the_image() {
         let s = Scratch::new();
         let disk = s.disk("vm.raw");
-        attach(&disk, &s.link("a"), ".raw").unwrap();
+        attach_path(&disk, &s.link("a"), ".raw").unwrap();
         assert_eq!(std::fs::read(s.link("a")).unwrap(), b"guest data");
         assert!(
             std::fs::symlink_metadata(s.link("a"))
@@ -197,7 +252,7 @@ mod tests {
     fn removing_the_instance_disk_keeps_the_image() {
         let s = Scratch::new();
         let disk = s.disk("vm.raw");
-        attach(&disk, &s.link("a"), ".raw").unwrap();
+        attach_path(&disk, &s.link("a"), ".raw").unwrap();
         std::fs::remove_file(s.link("a")).unwrap();
         assert_eq!(std::fs::read(&disk).unwrap(), b"guest data");
     }
@@ -206,16 +261,36 @@ mod tests {
     fn a_disk_held_by_another_instance_is_refused_until_it_is_released() {
         let s = Scratch::new();
         let disk = s.disk("vm.raw");
-        attach(&disk, &s.link("old"), ".raw").unwrap();
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
 
-        match attach(&disk, &s.link("new"), ".raw") {
+        match attach_path(&disk, &s.link("new"), ".raw") {
             Err(RuntimeError::DiskInUse(_, holder)) => assert_eq!(holder, "old"),
             other => panic!("expected DiskInUse, got {other:?}"),
         }
         assert!(std::fs::symlink_metadata(s.link("new")).is_err());
 
         std::fs::remove_file(s.link("old")).unwrap();
-        attach(&disk, &s.link("new"), ".raw").unwrap();
+        attach_path(&disk, &s.link("new"), ".raw").unwrap();
+    }
+
+    /// The disk a VMM opened was renamed, and another file put at its old
+    /// path: the holder's link now leads to that file, but the disk it holds
+    /// is still the renamed one.
+    #[test]
+    fn a_held_disk_renamed_away_is_still_in_use() {
+        let s = Scratch::new();
+        let disk = s.disk("vm.raw");
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
+        let renamed = s.0.join("renamed.raw");
+        std::fs::rename(&disk, &renamed).unwrap();
+        s.disk("vm.raw");
+
+        assert!(matches!(
+            attach_path(&renamed, &s.link("new"), ".raw"),
+            Err(RuntimeError::DiskInUse(..))
+        ));
+        // The file now at the old path is no one's.
+        attach_path(&disk, &s.link("other"), ".raw").unwrap();
     }
 
     #[test]
@@ -224,9 +299,9 @@ mod tests {
         let disk = s.disk("vm.raw");
         let alias = s.0.join("alias.raw");
         std::os::unix::fs::symlink(&disk, &alias).unwrap();
-        attach(&disk, &s.link("old"), ".raw").unwrap();
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
         assert!(matches!(
-            attach(&alias, &s.link("new"), ".raw"),
+            attach_path(&alias, &s.link("new"), ".raw"),
             Err(RuntimeError::DiskInUse(..))
         ));
     }
@@ -237,9 +312,9 @@ mod tests {
         let disk = s.disk("vm.raw");
         let hard = s.0.join("hard.raw");
         std::fs::hard_link(&disk, &hard).unwrap();
-        attach(&disk, &s.link("old"), ".raw").unwrap();
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
         assert!(matches!(
-            attach(&hard, &s.link("new"), ".raw"),
+            attach_path(&hard, &s.link("new"), ".raw"),
             Err(RuntimeError::DiskInUse(..))
         ));
     }
@@ -251,7 +326,7 @@ mod tests {
         let copy = s.0.join("sockets").join("other.raw");
         std::fs::write(&copy, b"someone else's disk").unwrap();
         assert!(matches!(
-            attach(&copy, &s.link("a"), ".raw"),
+            attach_path(&copy, &s.link("a"), ".raw"),
             Err(RuntimeError::ImageNotFound(_))
         ));
     }
@@ -261,50 +336,57 @@ mod tests {
         let s = Scratch::new();
         let disk = s.disk("vm.raw");
         let other = s.disk("other.raw");
-        attach(&other, &s.link("b"), ".raw").unwrap();
+        attach_path(&other, &s.link("b"), ".raw").unwrap();
         // A private copy (a plain file) of the same bytes is not a holder.
         std::fs::write(s.link("copy"), b"guest data").unwrap();
-        attach(&disk, &s.link("a"), ".raw").unwrap();
+        attach_path(&disk, &s.link("a"), ".raw").unwrap();
+    }
+
+    /// A holder whose record is empty, truncated or unreadable may hold any
+    /// disk: nothing is attached until the record is fixed, and the error
+    /// names it.
+    #[test]
+    fn a_holder_with_a_bad_record_refuses_the_attachment() {
+        let s = Scratch::new();
+        let disk = s.disk("vm.raw");
+        attach_path(&disk, &s.link("old"), ".raw").unwrap();
+        let record = record_path(&s.link("old"), ".raw");
+        for bad in ["", "file 12", "file x y", "file 1 2 3", "tape 4"] {
+            std::fs::write(&record, bad).unwrap();
+            match attach_path(&disk, &s.link("new"), ".raw") {
+                Err(RuntimeError::VmStartFailed(why)) => {
+                    assert!(why.contains(&*record.to_string_lossy()), "{why}")
+                }
+                other => panic!("expected a refusal for {bad:?}, got {other:?}"),
+            }
+            assert!(std::fs::symlink_metadata(s.link("new")).is_err());
+        }
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        assert!(matches!(
+            attach_path(&disk, &s.link("new"), ".raw"),
+            Err(RuntimeError::VmStartFailed(why)) if why.contains(&*record.to_string_lossy())
+        ));
     }
 
     #[test]
     fn a_retried_start_reuses_its_own_link() {
         let s = Scratch::new();
         let disk = s.disk("vm.raw");
-        attach(&disk, &s.link("a"), ".raw").unwrap();
-        attach(&disk, &s.link("a"), ".raw").unwrap();
+        attach_path(&disk, &s.link("a"), ".raw").unwrap();
+        attach_path(&disk, &s.link("a"), ".raw").unwrap();
     }
 
     #[test]
     fn a_missing_disk_or_a_directory_is_not_found() {
         let s = Scratch::new();
         assert!(matches!(
-            attach(&s.0.join("nope.raw"), &s.link("a"), ".raw"),
+            attach_path(&s.0.join("nope.raw"), &s.link("a"), ".raw"),
             Err(RuntimeError::ImageNotFound(_))
         ));
         assert!(matches!(
-            attach(&s.0, &s.link("a"), ".raw"),
+            attach_path(&s.0, &s.link("a"), ".raw"),
             Err(RuntimeError::ImageNotFound(_))
         ));
-    }
-
-    #[test]
-    fn a_fifo_is_not_a_bootable_image() {
-        let s = Scratch::new();
-        let fifo = s.0.join("image.fifo");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-        if !made.is_ok_and(|st| st.success()) {
-            eprintln!("skipping: mkfifo unavailable");
-            return;
-        }
-        assert!(matches!(
-            check_bootable(&fifo),
-            Err(RuntimeError::ImageNotFound(_))
-        ));
-        assert!(matches!(
-            check_bootable(&s.0),
-            Err(RuntimeError::ImageNotFound(_))
-        ));
-        assert!(check_bootable(&s.disk("vm.raw")).is_ok());
     }
 }

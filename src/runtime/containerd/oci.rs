@@ -333,6 +333,7 @@ mod tests {
 
     fn make_deployment() -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "dep-1".to_string(),
             created_at: "now".to_string(),
             updated_at: None,

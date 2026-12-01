@@ -72,6 +72,9 @@ pub(crate) fn classify_create_error(err: &RuntimeError) -> Disposition {
         RuntimeError::DiskInUse(..) => Disposition::Retry,
         // Needs the operator: grant CAP_NET_ADMIN, or allow unisolated guests.
         RuntimeError::GuestIsolationUnavailable(_) => Disposition::Terminal(Reason::Error),
+        // The image changed since admission: the next pass checks it again,
+        // and refuses it there if it is no longer allowed.
+        RuntimeError::ImageNotAdmitted(_) => Disposition::Retry,
         // Transient/unknown: worth a retry.
         RuntimeError::VmStartFailed(_)
         | RuntimeError::StatsFetchFailed(_)
@@ -173,6 +176,14 @@ pub(crate) fn create_error_outcome(
             "guest_isolation_unavailable",
             format!(
                 "The VM was not started: its network could not be isolated from the other guests and the host ({}). Give ring-server CAP_NET_ADMIN, or set allow_unisolated_guests = true for this runtime on a development host",
+                detail
+            ),
+        ),
+        RuntimeError::ImageNotAdmitted(detail) => (
+            Reason::Error,
+            "image_not_admitted",
+            format!(
+                "The VM was not started: the image it opened is not the one the namespace's security level allowed ({})",
                 detail
             ),
         ),

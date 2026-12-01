@@ -43,7 +43,16 @@ A VM with a network used to start even when Ring could not isolate it from the o
 
 ### Firecracker squashfs guests
 
-`ring-init` no longer writes environment values into the world-readable `/etc/profile.d/ring-env.sh`. Install the `ring-init` of this release in `init_path`.
+`ring-init` no longer writes environment values into the world-readable `/etc/profile.d/ring-env.sh`, and gives the environment only to the services of `config.environment_units`. Install the `ring-init` of this release in `init_path`.
+
+### VM environment and systemd services
+
+A VM's environment, secrets included, used to reach every systemd service of the guest through a global drop-in (`/etc/systemd/system/service.d/ring-env.conf`), unprivileged daemons included. Only the services named in `config.environment_units` get it now, and the global drop-in is removed at the next boot of a new instance (a persistent disk included). If your application runs as a systemd service and reads its configuration from the environment, list it:
+
+```yaml
+config:
+  environment_units: ["app.service"]
+```
 
 ### containerd named volumes
 

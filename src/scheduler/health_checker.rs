@@ -379,6 +379,7 @@ mod tests {
         health_checks: Vec<HealthCheck>,
     ) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: None,

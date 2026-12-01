@@ -178,7 +178,9 @@ One VM uses the disk at a time, so the deployment keeps one replica and is recre
 
 - `/etc/ring/env`: `KEY=value` lines, mode 0600
 - `/etc/profile.d/ring-env.sh`: loads `/etc/ring/env` into interactive shells that may read it (root and sudo). It holds no value itself, so a guest user without root does not see the environment, secrets included
-- `/etc/systemd/system/service.d/ring-env.conf`: drop-in with `EnvironmentFile=-/etc/ring/env`
+- `/etc/systemd/system/<service>.d/ring-env.conf`: a drop-in with `EnvironmentFile=-/etc/ring/env`, for each service of [`config.environment_units`](/documentation/reference/manifest#environment_units-the-services-that-get-the-environment) only
+
+Systemd reads its units before cloud-init writes these files, so at the end of the first boot of each instance Ring's cloud-config runs `systemctl daemon-reload`, then restarts each listed service, and each one whose drop-in was removed, if it already runs.
 
 **Requires** a guest image with cloud-init (every standard cloud image ships it). Custom images from scratch (e.g. Buildroot) won't pick the variables up unless you add cloud-init or read `/etc/ring/env` yourself.
 

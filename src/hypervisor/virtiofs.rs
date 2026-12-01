@@ -14,6 +14,7 @@
 //! by exporting `RING_VIRTIOFSD` to a custom path.
 
 use crate::hypervisor::error::RuntimeError;
+use crate::hypervisor::helper_process;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
@@ -74,6 +75,7 @@ impl Drop for VirtiofsMount {
                 .unwrap_or_else(|| std::ffi::OsString::from("pid")),
         );
         let _ = std::fs::remove_file(&pid_path);
+        let _ = std::fs::remove_file(helper_process::record_beside(&self.socket_path));
     }
 }
 
@@ -140,40 +142,50 @@ pub(crate) async fn spawn_virtiofsd(
         command.arg("--cache").arg("never");
     }
 
-    let mut child = command.spawn().map_err(|e| {
-        RuntimeError::Other(format!(
-            "failed to spawn virtiofsd at {:?}: {}",
-            binary_path, e
-        ))
-    })?;
-
-    // Read its stderr, or a full pipe blocks virtiofsd on its next log line.
-    crate::hypervisor::child_output::drain_stderr(&mut child, format!("virtiofsd {}", tag));
-
-    // Wait for the socket to appear (virtiofsd creates it once it's ready).
-    for _ in 0..50 {
-        if socket_path.exists() {
-            return Ok(VirtiofsMount {
-                tag: tag.to_string(),
-                socket_path: socket_path.to_path_buf(),
-                destination: destination.to_string(),
-                read_only,
-                child,
-            });
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-    }
-
-    // Socket never appeared: the daemon either died or hung. Kill it and
-    // surface what we can from stderr.
+    // Owned by its guard from the spawn on: a start dropped during the wait
+    // below kills it.
     let mut mount = VirtiofsMount {
         tag: tag.to_string(),
         socket_path: socket_path.to_path_buf(),
         destination: destination.to_string(),
         read_only,
-        child,
+        child: command.spawn().map_err(|e| {
+            RuntimeError::Other(format!(
+                "failed to spawn virtiofsd at {:?}: {}",
+                binary_path, e
+            ))
+        })?,
     };
-    let _ = mount.child.start_kill();
+
+    // Recorded beside its socket, for a server that crashed before dropping
+    // the mount to find it (see `helper_process`). One that cannot be
+    // recorded is killed with the mount.
+    let record = helper_process::record_beside(socket_path);
+    let recorded = match mount.child.id() {
+        Some(pid) => helper_process::record(&record, pid),
+        None => Err(std::io::Error::other("virtiofsd exited at once")),
+    };
+    recorded.map_err(|e| {
+        RuntimeError::Other(format!(
+            "cannot record virtiofsd at {}: {}",
+            record.display(),
+            e
+        ))
+    })?;
+
+    // Read its stderr, or a full pipe blocks virtiofsd on its next log line.
+    crate::hypervisor::child_output::drain_stderr(&mut mount.child, format!("virtiofsd {}", tag));
+
+    // Wait for the socket to appear (virtiofsd creates it once it's ready).
+    for _ in 0..50 {
+        if socket_path.exists() {
+            return Ok(mount);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    }
+
+    // Socket never appeared: the daemon either died or hung. Dropping the
+    // mount kills it.
     Err(RuntimeError::Other(
         "virtiofsd did not create its socket within 5s".to_string(),
     ))
@@ -194,6 +206,104 @@ mod tests {
     /// A `tokio::sync::Mutex` (not `std`) so the async tests can keep the guard
     /// held across their `.await` points without tripping `await_holding_lock`.
     static ENV_GUARD: Mutex<()> = Mutex::const_new(());
+
+    /// A start dropped while virtiofsd has not created its socket yet kills
+    /// it: its guard exists from the spawn on.
+    #[tokio::test]
+    async fn a_spawn_cut_short_kills_the_daemon() {
+        let dir = scratch_dir("cut-spawn");
+        let pid_file = dir.join("pid");
+        let binary = dir.join("virtiofsd");
+        crate::fixtures::write_executable(
+            &binary,
+            &format!(
+                "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            spawn_virtiofsd(
+                &binary,
+                &shared,
+                &dir.join("vm.virtiofs-0.sock"),
+                "tag",
+                "/data",
+                false,
+                false,
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the spawn was meant to be cut short");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.is_empty()
+                || stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(gone, "virtiofsd outlived the start that spawned it");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The virtiofsd a crashed server left (its mount never dropped) is
+    /// found by the record written beside its socket.
+    #[tokio::test]
+    async fn a_recorded_daemon_outlives_no_crash() {
+        let dir = scratch_dir("recorded");
+        let binary = dir.join("fake-virtiofsd");
+        // Creates the socket it is given, then waits.
+        crate::fixtures::write_executable(&binary, "#!/bin/sh\ntouch \"$2\"\nexec sleep 30\n");
+        let shared = dir.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let socket = dir.join("vm-1.virtiofs-0.sock");
+
+        let mount = spawn_virtiofsd(&binary, &shared, &socket, "tag", "/data", false, false)
+            .await
+            .unwrap();
+        let record = helper_process::record_beside(&socket);
+        let pid: i32 = std::fs::read_to_string(&record)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        std::mem::forget(mount);
+
+        helper_process::kill_instance_helpers(&dir, "vm-1", "").unwrap();
+
+        let mut gone = false;
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat.rsplit(')').next().unwrap_or("").trim_start();
+            if stat.is_empty() || state.starts_with('Z') {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(gone, "the recorded virtiofsd survived");
+        assert!(!record.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn locate_respects_env_override() {

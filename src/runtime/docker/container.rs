@@ -1263,6 +1263,7 @@ mod tests {
             restart_interval: None,
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         assert_eq!(build_user_config(&config), Some("1000:1000".to_string()));
     }
@@ -1285,6 +1286,7 @@ mod tests {
             restart_interval: None,
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         assert_eq!(build_user_config(&config), Some("1000".to_string()));
     }
@@ -1354,6 +1356,7 @@ mod tests {
             restart_interval: None,
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         assert_eq!(get_stop_timeout(&config), Some(120));
     }
@@ -1372,6 +1375,7 @@ mod tests {
             restart_interval: None,
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         assert_eq!(get_stop_timeout(&config), None);
         assert_eq!(get_stop_timeout(&None), None);
@@ -1395,6 +1399,7 @@ mod tests {
             restart_interval: None,
             persistent_disk: false,
             cloud_init: None,
+            environment_units: Vec::new(),
         });
         assert_eq!(get_privileged_config(&config), Some(true));
     }

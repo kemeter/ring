@@ -17,6 +17,7 @@ use crate::config::server::FirecrackerConfig;
 use crate::hypervisor::cloud_init::{GuestMount, GuestNet};
 use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::host_net::{InstanceNet, cid_for_instance};
+use crate::hypervisor::image::VmImage;
 use crate::hypervisor::instance_driver::{InstanceDriver, Observation};
 use crate::hypervisor::lifecycle_trait::{Log, RuntimeLifecycle, classify_log, extract_date};
 use crate::hypervisor::port_forwarder::{self, PortForwarder};
@@ -189,6 +190,8 @@ pub struct FirecrackerLifecycle {
     port_forwarders: Mutex<HashMap<String, Vec<PortForwarder>>>,
     /// How each firecracker process this server spawned exited.
     exits: VmExits,
+    /// Starts under way, to tell one cut short from an instance.
+    starts: crate::hypervisor::starts::Starts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +212,7 @@ impl FirecrackerLifecycle {
             taps: Mutex::new(HashMap::new()),
             port_forwarders: Mutex::new(HashMap::new()),
             exits: VmExits::default(),
+            starts: Default::default(),
         }
     }
 
@@ -457,11 +461,14 @@ impl FirecrackerLifecycle {
     }
 
     /// Boot one worker microVM. Returns the new instance id on success.
+    /// Boot `instance_id` for `deployment`. On an error, what it created so
+    /// far is left to [`Self::stop_vm`], which the caller runs.
     async fn start_vm(
         &self,
+        instance_id: &str,
         deployment: &Deployment,
         resolved_mounts: &[ResolvedMount],
-    ) -> Result<String, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         // Pre-flight: kernel + base rootfs must exist before we spawn anything.
         if !Path::new(&self.config.kernel_path).exists() {
             return Err(RuntimeError::VmStartFailed(format!(
@@ -469,13 +476,10 @@ impl FirecrackerLifecycle {
                 self.config.kernel_path
             )));
         }
-        if !Path::new(&deployment.image).exists() {
-            return Err(RuntimeError::ImageNotFound(format!(
-                "rootfs image '{}' not found on host",
-                deployment.image
-            )));
-        }
-        crate::hypervisor::persistent_disk::check_bootable(Path::new(&deployment.image))?;
+        // Opened once and checked against what admission allowed: everything
+        // below reads the image through this open file, never by its path
+        // again (see `VmImage`).
+        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
 
         // Admission control before the rootfs copy and the VM boot. A microVM
         // reserves its whole memory at boot, so an over-ask dies on an opaque
@@ -488,30 +492,22 @@ impl FirecrackerLifecycle {
         // and the host's networks, or not started (see `require_isolation`).
         crate::hypervisor::host_nat::require_isolation(self.config.allow_unisolated_guests)?;
 
-        // Private to Ring's user: it stages the decrypted config files and the
-        // environment handed to the guest.
-        crate::runtime::config_files::create_private_dir(std::path::Path::new(
-            &self.config.socket_dir,
-        ))
-        .map_err(|e| {
-            RuntimeError::VmStartFailed(format!(
-                "could not create socket_dir '{}': {}",
-                self.config.socket_dir, e
-            ))
-        })?;
-
-        let instance_id = format!("{}-{}", deployment.id, tiny_id());
-        let socket_path = self.socket_path(&instance_id);
+        let socket_path = self.socket_path(instance_id);
         // The VM's own writable disk: a full copy of an ext4 image, or the
         // writable layer over a squashfs one. Either way it is private to the
         // instance and removed with it.
-        let rootfs_rw = self.rootfs_path(&instance_id);
+        let rootfs_rw = self.rootfs_path(instance_id);
 
         let persistent = deployment
             .config
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
-        let squashfs = super::initramfs::is_squashfs(Path::new(&deployment.image));
+        let squashfs = image.is_squashfs().map_err(|e| {
+            RuntimeError::InstanceCreationFailed(format!(
+                "cannot read the header of '{}': {}",
+                deployment.image, e
+            ))
+        })?;
         // The API refuses it too, but the image may have changed since.
         if squashfs
             && deployment
@@ -556,31 +552,25 @@ impl FirecrackerLifecycle {
         } else if persistent {
             // The VM boots on the image itself, through a link that teardown
             // removes without touching the disk.
-            crate::hypervisor::persistent_disk::attach(
-                Path::new(&deployment.image),
-                Path::new(&rootfs_rw),
-                ".ext4",
-            )?;
+            crate::hypervisor::persistent_disk::attach(&image, Path::new(&rootfs_rw), ".ext4")?;
             None
         } else {
             // Firecracker mutates the rootfs in place; give each VM a private
             // copy so replicas and reboots don't share guest state.
-            std::fs::copy(&deployment.image, &rootfs_rw).map_err(|e| {
-                // A partial copy would read as an instance that ended.
-                let _ = std::fs::remove_file(&rootfs_rw);
-                RuntimeError::VmStartFailed(format!(
-                    "could not copy rootfs '{}' -> '{}': {}",
-                    deployment.image, rootfs_rw, e
-                ))
-            })?;
+            image.copy_to(Path::new(&rootfs_rw)).await?;
             None
         };
+        // A VM booting on the image itself (a squashfs lower layer, a
+        // persistent disk) gets it open, and opens nothing by its path.
+        let boots_on_image = squashfs || persistent;
+        let inherited = image.inherited_path();
         let rootfs = match &initrd {
             Some(initrd) => RootDisks::Overlay {
-                lower: &deployment.image,
+                lower: &inherited,
                 upper: &rootfs_rw,
                 initrd,
             },
+            None if persistent => RootDisks::Copy { rootfs: &inherited },
             None => RootDisks::Copy { rootfs: &rootfs_rw },
         };
 
@@ -595,7 +585,7 @@ impl FirecrackerLifecycle {
         // first, which makes copy-truncate rotation land new output at offset 0
         // instead of leaving a sparse hole. The instance id is unique per boot
         // (`<deployment>-<tiny_id>`), so there is no stale file to clear.
-        let console_log = self.console_log_path(&instance_id);
+        let console_log = self.console_log_path(instance_id);
         let (out, err): (std::process::Stdio, std::process::Stdio) =
             match std::fs::OpenOptions::new()
                 .create(true)
@@ -614,13 +604,16 @@ impl FirecrackerLifecycle {
             };
 
         // Spawn the firecracker process bound to its API socket.
-        let mut child = match tokio::process::Command::new(&self.config.binary_path)
+        let mut command = tokio::process::Command::new(&self.config.binary_path);
+        command
             .arg("--api-sock")
             .arg(&socket_path)
             .stdout(out)
-            .stderr(err)
-            .spawn()
-        {
+            .stderr(err);
+        if boots_on_image {
+            image.pass_to(&mut command);
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = std::fs::remove_file(&rootfs_rw);
@@ -630,17 +623,30 @@ impl FirecrackerLifecycle {
                 )));
             }
         };
+        // The VMM holds the image now if it boots on it, and a copy is made:
+        // Ring's own descriptor is not kept through the rest of the boot.
+        drop(image);
         let Some(pid) = child.id() else {
             let _ = std::fs::remove_file(&rootfs_rw);
             return Err(RuntimeError::VmStartFailed(
                 "firecracker exited as soon as it was spawned".to_string(),
             ));
         };
+        // Tracked from its spawn, so a start that fails or is cut short past
+        // this point stops this very process.
+        let (_, mem_mib) = parse_resources(deployment);
+        self.pids.lock().unwrap().insert(
+            instance_id.to_string(),
+            InstanceProcessInfo {
+                pid,
+                memory_limit_bytes: (mem_mib as u64).saturating_mul(1024 * 1024),
+            },
+        );
         // Wait on the process and record how it ends: that is how a VM whose
         // process is gone gets its exit code, and it reaps the process.
-        self.exits.watch(&instance_id);
+        self.exits.watch(instance_id);
         let exits = self.exits.clone();
-        let watched_id = instance_id.clone();
+        let watched_id = instance_id.to_string();
         tokio::spawn(async move {
             let status = child.wait().await;
             exits.record(&watched_id, status);
@@ -656,7 +662,7 @@ impl FirecrackerLifecycle {
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         }
         if !ready {
-            self.kill_spawned(&instance_id, pid).await;
+            self.kill_spawned(instance_id, pid).await;
             let _ = std::fs::remove_file(&rootfs_rw);
             return Err(RuntimeError::VmStartFailed(
                 "firecracker API socket never appeared".to_string(),
@@ -674,13 +680,13 @@ impl FirecrackerLifecycle {
         // matching guest IP.
         let net_alloc = Some(
             crate::hypervisor::net_slots::slots()
-                .claim(&instance_id)
+                .claim(instance_id)
                 .map_err(|e| {
                     RuntimeError::VmStartFailed(format!("could not claim a network slot: {e}"))
                 })?,
         );
         if let Some(n) = &net_alloc {
-            self.reclaim_stale_tap(&n.tap_name, &instance_id);
+            self.reclaim_stale_tap(&n.tap_name, instance_id);
         }
         let tap = match &net_alloc {
             Some(n) => match TapDevice::create(&n.tap_name, &n.host_ip, n.prefix_len) {
@@ -688,7 +694,7 @@ impl FirecrackerLifecycle {
                     if let Err(e) = crate::hypervisor::host_nat::guard_tap_source(&n.tap_name) {
                         if !self.config.allow_unisolated_guests {
                             // `t` drops here, deleting the interface.
-                            self.kill_spawned(&instance_id, pid).await;
+                            self.kill_spawned(instance_id, pid).await;
                             let _ = std::fs::remove_file(&socket_path);
                             let _ = std::fs::remove_file(&rootfs_rw);
                             return Err(RuntimeError::GuestIsolationUnavailable(e));
@@ -703,7 +709,7 @@ impl FirecrackerLifecycle {
                     Some(t)
                 }
                 Err(e) => {
-                    self.kill_spawned(&instance_id, pid).await;
+                    self.kill_spawned(instance_id, pid).await;
                     let _ = std::fs::remove_file(&socket_path);
                     let _ = std::fs::remove_file(&rootfs_rw);
                     return Err(e);
@@ -718,7 +724,7 @@ impl FirecrackerLifecycle {
         let boot = self
             .configure_and_boot(
                 &client,
-                &instance_id,
+                instance_id,
                 &rootfs,
                 deployment,
                 net_alloc.as_ref(),
@@ -727,16 +733,16 @@ impl FirecrackerLifecycle {
             .await;
         if let Err(e) = boot {
             // `tap` drops here, deleting the interface.
-            self.kill_spawned(&instance_id, pid).await;
+            self.kill_spawned(instance_id, pid).await;
             let _ = std::fs::remove_file(&socket_path);
             let _ = std::fs::remove_file(&rootfs_rw);
-            let _ = std::fs::remove_file(self.cidata_path(&instance_id));
+            let _ = std::fs::remove_file(self.cidata_path(instance_id));
             crate::hypervisor::cloud_init::remove_seed_leftovers(
                 Path::new(&self.config.socket_dir),
-                &instance_id,
+                instance_id,
             );
-            let _ = std::fs::remove_file(self.guest_config_path(&instance_id));
-            self.cleanup_ephemeral_volumes(&instance_id);
+            let _ = std::fs::remove_file(self.guest_config_path(instance_id));
+            self.cleanup_ephemeral_volumes(instance_id);
             return Err(RuntimeError::VmStartFailed(format!(
                 "configure/boot failed for {}: {}",
                 instance_id, e
@@ -749,28 +755,33 @@ impl FirecrackerLifecycle {
         // Drop kills any socat already spawned on early return.
         if let Some(n) = &net_alloc {
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
-            for p in &deployment.ports {
+            for (i, p) in deployment.ports.iter().enumerate() {
                 match port_forwarder::spawn_forwarder(
                     &n.guest_ip,
                     p.published,
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {
                     Ok(fw) => forwarders.push(fw),
                     Err(e) => {
                         let _ = client.send_ctrl_alt_del().await;
-                        self.kill_spawned(&instance_id, pid).await;
+                        self.kill_spawned(instance_id, pid).await;
                         let _ = std::fs::remove_file(&socket_path);
                         let _ = std::fs::remove_file(&rootfs_rw);
-                        let _ = std::fs::remove_file(self.cidata_path(&instance_id));
+                        let _ = std::fs::remove_file(self.cidata_path(instance_id));
                         crate::hypervisor::cloud_init::remove_seed_leftovers(
                             Path::new(&self.config.socket_dir),
-                            &instance_id,
+                            instance_id,
                         );
-                        let _ = std::fs::remove_file(self.guest_config_path(&instance_id));
+                        let _ = std::fs::remove_file(self.guest_config_path(instance_id));
                         return Err(e);
                     }
                 }
@@ -779,25 +790,16 @@ impl FirecrackerLifecycle {
                 self.port_forwarders
                     .lock()
                     .unwrap()
-                    .insert(instance_id.clone(), forwarders);
+                    .insert(instance_id.to_string(), forwarders);
             }
         }
 
-        let (_, mem_mib) = parse_resources(deployment);
-        let memory_limit_bytes = (mem_mib as u64).saturating_mul(1024 * 1024);
-        self.pids.lock().unwrap().insert(
-            instance_id.clone(),
-            InstanceProcessInfo {
-                pid,
-                memory_limit_bytes,
-            },
-        );
         if let Some(t) = tap {
-            self.taps.lock().unwrap().insert(instance_id.clone(), t);
+            self.taps.lock().unwrap().insert(instance_id.to_string(), t);
         }
         info!("Firecracker microVM {} booted (pid {})", instance_id, pid);
         admission.keep();
-        Ok(instance_id)
+        Ok(())
     }
 
     fn cidata_path(&self, instance_id: &str) -> String {
@@ -1004,10 +1006,17 @@ impl FirecrackerLifecycle {
         // Drop the port-forwarders first so nothing still routes to the guest.
         self.port_forwarders.lock().unwrap().remove(instance_id);
 
-        // Best-effort graceful shutdown if the socket is still live.
+        // Best-effort graceful shutdown if the socket is still live. Bounded:
+        // a VMM that accepts the request and never answers would otherwise
+        // hold the stop past the pass's timeout, every pass, and never reach
+        // the kill below.
         if Path::new(&socket_path).exists() {
             let client = FirecrackerClient::new(&socket_path);
-            let _ = client.send_ctrl_alt_del().await;
+            let _ = tokio::time::timeout(
+                crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT,
+                client.send_ctrl_alt_del(),
+            )
+            .await;
             tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
         }
 
@@ -1030,23 +1039,53 @@ impl FirecrackerLifecycle {
             self.kill_pid(pid).await;
         }
 
+        // Forwarders a crashed server spawned for this instance, which no
+        // guard kills: they would hold the published ports. Only those it
+        // recorded. One that may still run keeps the instance, its files and
+        // its network slot for a later pass: released, the slot and the port
+        // could go to another instance while the forwarder still holds them.
+        if let Err(e) = crate::hypervisor::helper_process::kill_instance_helpers(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+            "",
+        ) {
+            warn!(
+                "Firecracker: cannot stop the helpers of {}, kept for a later pass: {}",
+                instance_id, e
+            );
+            return false;
+        }
+
         // Delete the host tap. For instances we booted it's in `taps` and its
-        // Drop runs TapDevice::delete. After a restart the map is empty, so
-        // look the tap up from the instance's network slot, which is kept on
-        // disk (see `net_slots`), and delete it directly, otherwise the
-        // interface leaks on the host. The VM process is already dead (kill_pid waited), so the tap's
-        // backend is free. Harmless if the instance never had a tap: delete just
-        // fails to re-attach and no-ops.
+        // Drop runs TapDevice::delete. After a restart, or for a start that
+        // failed or was cut short, the map holds none: the tap is found from
+        // the slot the instance claimed, kept on disk (see `net_slots`), and
+        // deleted directly, otherwise the interface leaks on the host. Only a
+        // slot the instance provably holds: a start that failed before its
+        // claim has no tap, and the slot its id hashes to may be another
+        // VM's, live. The VM process is already dead (kill_pid waited), so
+        // the tap's backend is free.
         if self.taps.lock().unwrap().remove(instance_id).is_none() {
-            let name = crate::hypervisor::net_slots::slots()
-                .lookup(instance_id)
-                .tap_name;
-            TapDevice::adopt(&name).delete();
+            let legacy = !crate::hypervisor::starts::Starts::marked(
+                Path::new(&self.config.socket_dir),
+                instance_id,
+            );
+            if let Some(net) = crate::hypervisor::net_slots::slots().owned(instance_id, legacy) {
+                TapDevice::adopt(&net.tap_name).delete();
+            }
         }
         crate::hypervisor::net_slots::slots().release(instance_id);
 
         let _ = std::fs::remove_file(&socket_path);
         let _ = std::fs::remove_file(self.rootfs_path(instance_id));
+        // What a copy cut short by a crash left.
+        let _ = std::fs::remove_file(crate::hypervisor::image::partial_path(Path::new(
+            &self.rootfs_path(instance_id),
+        )));
+        let _ = std::fs::remove_file(crate::hypervisor::persistent_disk::record_path(
+            Path::new(&self.rootfs_path(instance_id)),
+            ".ext4",
+        ));
         let _ = std::fs::remove_file(self.cidata_path(instance_id));
         let _ = std::fs::remove_file(self.guest_config_path(instance_id));
         crate::hypervisor::cloud_init::remove_seed_leftovers(
@@ -1073,6 +1112,10 @@ impl FirecrackerLifecycle {
         let vsock_base = self.vsock_path(instance_id);
         let _ = std::fs::remove_file(&vsock_base);
         let _ = std::fs::remove_file(format!("{}_{}", vsock_base, RING_AGENT_VSOCK_PORT));
+        crate::hypervisor::starts::Starts::remove_marker(
+            Path::new(&self.config.socket_dir),
+            instance_id,
+        );
         !Path::new(&socket_path).exists()
     }
 
@@ -1149,11 +1192,23 @@ impl FirecrackerLifecycle {
     /// Instances of a deployment that are alive on disk (socket present) but
     /// absent from our PID map — i.e. inherited from a previous `ring-server`.
     /// These are the ones whose in-process networking state was lost on restart.
+    /// An unfinished start is no instance: it is not re-adopted, and the
+    /// next observation removes it if it was abandoned.
     fn orphan_instances(&self, deployment_id: &str) -> Vec<String> {
         let pids = self.pids.lock().unwrap();
-        self.scan_instances(deployment_id)
+        self.started_instances(deployment_id)
             .into_iter()
             .filter(|id| !pids.contains_key(id))
+            .collect()
+    }
+
+    /// [`Self::scan_instances`] without the starts not finished yet, under way
+    /// or abandoned: their VMM has its socket before any guest boots.
+    fn started_instances(&self, deployment_id: &str) -> Vec<String> {
+        let socket_dir = Path::new(&self.config.socket_dir);
+        self.scan_instances(deployment_id)
+            .into_iter()
+            .filter(|id| !crate::hypervisor::starts::Starts::marked(socket_dir, id))
             .collect()
     }
 
@@ -1248,6 +1303,24 @@ impl FirecrackerLifecycle {
             {
                 continue;
             }
+            // A forwarder orphaned by an unclean exit of the previous
+            // ring-server is reparented to init and still holds the port;
+            // kill it first so the re-spawn below doesn't hit "address
+            // already in use". No-op when the old server SIGKILLed it or
+            // exited cleanly (Drop killed it). Before the tap is adopted: its
+            // guard deletes it when dropped, so skipping the instance after
+            // would cut a running guest's network.
+            if let Err(e) = crate::hypervisor::helper_process::kill_instance_helpers(
+                Path::new(&self.config.socket_dir),
+                &instance_id,
+                "forward-",
+            ) {
+                warn!(
+                    "Firecracker: cannot stop the old forwarders of {}, ports not re-adopted: {}",
+                    instance_id, e
+                );
+                continue;
+            }
             let net = crate::hypervisor::net_slots::slots().lookup(&instance_id);
             // The tap is persistent, so it's still on the host — adopt by name
             // and bring it back under our ownership. ensure_outbound_nat is
@@ -1259,15 +1332,14 @@ impl FirecrackerLifecycle {
 
             let mut forwarders = Vec::with_capacity(deployment.ports.len());
             let mut ok = true;
-            for p in &deployment.ports {
-                // A forwarder orphaned by an unclean exit of the previous
-                // ring-server is reparented to init and still holds the port;
-                // kill it first so the re-spawn below doesn't hit "address
-                // already in use". No-op when the old server SIGKILLed it or
-                // exited cleanly (Drop killed it).
-                port_forwarder::kill_orphan_forwarder(
-                    p.host_ip.as_deref(),
+            for (i, p) in deployment.ports.iter().enumerate() {
+                // One a Ring without helper records spawned: matched by its
+                // whole command line.
+                port_forwarder::kill_unrecorded_forwarder(
+                    &net.guest_ip,
                     p.published,
+                    p.target,
+                    p.host_ip.as_deref(),
                     p.protocol,
                 );
                 match port_forwarder::spawn_forwarder(
@@ -1276,6 +1348,11 @@ impl FirecrackerLifecycle {
                     p.target,
                     p.host_ip.as_deref(),
                     p.protocol,
+                    &crate::hypervisor::helper_process::record_path(
+                        Path::new(&self.config.socket_dir),
+                        &instance_id,
+                        &format!("forward-{i}"),
+                    ),
                 )
                 .await
                 {
@@ -1342,6 +1419,25 @@ impl FirecrackerLifecycle {
         ids
     }
 
+    /// A new instance id of `deployment_id` no file of the socket directory
+    /// carries yet. A failed start removes every file of its id: an id that
+    /// is another instance's would have it remove that instance's disk, and
+    /// stop its VM.
+    fn unused_instance_id(&self, deployment_id: &str) -> String {
+        loop {
+            let candidate = format!("{}-{}", deployment_id, tiny_id());
+            let prefix = format!("{candidate}.");
+            let taken = std::fs::read_dir(&self.config.socket_dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            });
+            if !taken {
+                return candidate;
+            }
+        }
+    }
+
     /// Whether an instance is genuinely alive: its API socket is on disk AND a
     /// `firecracker` process is still bound to it. Firecracker removes the
     /// socket on a clean exit (guest poweroff), but a crash can leave a stale
@@ -1354,10 +1450,14 @@ impl FirecrackerLifecycle {
 }
 
 /// The instance a file of the socket directory belongs to, when it is one of
-/// the two that exist for as long as the instance does: its writable disk
-/// (`<id>.ext4`, not a volume image `<id>.vol<N>.ext4`) or its API socket.
+/// those that exist for as long as the instance does: its writable disk
+/// (`<id>.ext4`, not a volume image `<id>.vol<N>.ext4`), its API socket, or
+/// the marker of its start until the start finishes.
 fn instance_id_from_file_name(name: &str) -> Option<&str> {
-    if let Some(id) = name.strip_suffix(".sock") {
+    if let Some(id) = name
+        .strip_suffix(".sock")
+        .or_else(|| name.strip_suffix(crate::hypervisor::starts::MARKER_SUFFIX))
+    {
         return Some(id);
     }
     let id = name.strip_suffix(".ext4")?;
@@ -1661,8 +1761,23 @@ impl InstanceDriver for FirecrackerLifecycle {
         self.exits
             .retain_known(&format!("{}-", deployment.id), &ids);
 
+        let socket_dir = Path::new(&self.config.socket_dir);
         let mut observation = Observation::default();
         for instance_id in ids {
+            // Not an instance yet.
+            if self.starts.under_way(&instance_id) {
+                continue;
+            }
+            // A start cut short (its pass timed out, or Ring stopped): what it
+            // spawned goes, rather than counting as a replica or an exit.
+            if self.starts.abandoned(socket_dir, &instance_id) {
+                warn!(
+                    "Firecracker: removing {}, whose start never finished",
+                    instance_id
+                );
+                self.stop_vm(&instance_id).await;
+                continue;
+            }
             let (exit_code, finished_at) = match self.exits.get(&instance_id) {
                 Some(Watched::Exited(exit)) => (exit.exit_code, exit.finished_at),
                 // Spawned here and not exited yet.
@@ -1703,9 +1818,45 @@ impl InstanceDriver for FirecrackerLifecycle {
         deployment: &mut Deployment,
         resolved_mounts: &[ResolvedMount],
     ) -> Result<(), RuntimeError> {
-        let instance_id = self.start_vm(deployment, resolved_mounts).await?;
-        deployment.instances.push(instance_id);
-        Ok(())
+        // Private to Ring's user: it stages the decrypted config files and the
+        // environment handed to the guest.
+        let socket_dir = Path::new(&self.config.socket_dir);
+        crate::runtime::config_files::create_private_dir(socket_dir).map_err(|e| {
+            RuntimeError::VmStartFailed(format!(
+                "could not create socket_dir '{}': {}",
+                self.config.socket_dir, e
+            ))
+        })?;
+        let instance_id = self.unused_instance_id(&deployment.id);
+        let start = self
+            .starts
+            .begin(socket_dir, &instance_id)
+            .map_err(RuntimeError::Io)?;
+        match self
+            .start_vm(&instance_id, deployment, resolved_mounts)
+            .await
+        {
+            Ok(()) => match start.succeeded() {
+                Ok(()) => {
+                    deployment.instances.push(instance_id);
+                    Ok(())
+                }
+                // The marker stays: the next pass would stop the VM as an
+                // abandoned start. Stopped now, and reported as failed.
+                Err(e) => {
+                    self.stop_vm(&instance_id).await;
+                    Err(RuntimeError::VmStartFailed(format!(
+                        "{instance_id} booted, but its start marker could not be removed: {e}"
+                    )))
+                }
+            },
+            Err(e) => {
+                // Whatever the failed start spawned or wrote would otherwise
+                // be reported as an instance.
+                self.stop_vm(&instance_id).await;
+                Err(e)
+            }
+        }
     }
 
     /// `stop_vm` removes the instance's disk before returning, so a stopped
@@ -1748,7 +1899,7 @@ impl InstanceDriver for FirecrackerLifecycle {
 #[async_trait]
 impl RuntimeLifecycle for FirecrackerLifecycle {
     async fn list_instances(&self, deployment_id: String, status: &str) -> Vec<String> {
-        let ids = self.scan_instances(&deployment_id);
+        let ids = self.started_instances(&deployment_id);
         match fc_liveness_for_status(status) {
             // "all" — every instance with a socket on disk, alive or not.
             FcFilter::Any => ids,
@@ -2442,6 +2593,113 @@ mod tests {
         assert_eq!(lc.rootfs_path("dep-1-abc"), "/tmp/fc/dep-1-abc.ext4");
     }
 
+    /// A start cut short, as the apply timeout drops its pass, is no replica
+    /// and no exit: the next observation stops the VMM it spawned and removes
+    /// its files.
+    #[tokio::test]
+    async fn a_start_cut_short_leaves_no_replica_and_its_vmm_goes() {
+        let (_, dir) = lifecycle_with_scratch_dir("cut-start");
+        std::fs::write(dir.join("vmlinux"), b"").unwrap();
+        std::fs::write(dir.join("rootfs.ext4"), vec![0u8; 4096]).unwrap();
+        let socket_dir = dir.join("sockets");
+        let lc = FirecrackerLifecycle::new(FirecrackerRuntimeConfig {
+            binary_path: silent_vmm(&dir),
+            kernel_path: dir.join("vmlinux").to_string_lossy().into_owned(),
+            socket_dir: socket_dir.to_string_lossy().into_owned(),
+            allow_unisolated_guests: true,
+            ..FirecrackerRuntimeConfig::default()
+        });
+        let mut deployment = job_deployment(DeploymentStatus::Running);
+        deployment.image = dir.join("rootfs.ext4").to_string_lossy().into_owned();
+        deployment.admitted_image = crate::models::security_level::AdmittedImage::Any;
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            lc.start_instance(&mut deployment, &[]),
+        )
+        .await;
+        assert!(cut.is_err(), "the start was meant to be cut short");
+        let ids = lc.instance_ids(&deployment.id);
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let pid = lc.pids.lock().unwrap()[&ids[0]].pid;
+
+        let observation = lc.observe(&deployment).await.unwrap();
+        assert!(observation.running.is_empty(), "{:?}", observation.running);
+        assert!(observation.terminated.is_empty());
+        assert!(
+            process_gone(pid),
+            "the VMM of the abandoned start still runs"
+        );
+        let left: Vec<_> = std::fs::read_dir(&socket_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM has its socket before any guest boots: an unfinished start is
+    /// neither listed nor re-adopted as an instance.
+    #[tokio::test]
+    async fn an_unfinished_start_is_not_listed_nor_re_adopted() {
+        let (lc, dir) = lifecycle_with_scratch_dir("unfinished-list");
+        for f in ["dep-1-done.sock", "dep-1-cut.sock", "dep-1-cut.starting"] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        assert_eq!(
+            lc.list_instances("dep-1".to_string(), "all").await,
+            ["dep-1-done"]
+        );
+        assert_eq!(lc.orphan_instances("dep-1"), ["dep-1-done"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM whose API accepts a request and never answers: the stop gives up
+    /// on the graceful shutdown in bounded time and goes on with the rest.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_forever_on_a_silent_api() {
+        let (lc, dir) = lifecycle_with_scratch_dir("silent-api");
+        let socket = lc.socket_path("dep-1-silent");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let held = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+
+        let stopped = tokio::time::timeout(
+            crate::hypervisor::vm_exits::GRACEFUL_SHUTDOWN_TIMEOUT
+                + std::time::Duration::from_secs(5),
+            lc.stop_vm("dep-1-silent"),
+        )
+        .await;
+        held.abort();
+        assert!(stopped.is_ok(), "the stop hung on the silent API");
+        assert!(!Path::new(&socket).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A VMM that never serves its API: a start on it waits for its socket.
+    fn silent_vmm(dir: &Path) -> String {
+        let path = dir.join("silent-vmm");
+        crate::fixtures::write_executable(&path, "#!/bin/sh\nexec sleep 30\n");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Whether `pid` is gone, or a zombie waiting to be reaped.
+    fn process_gone(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(true)
+    }
+
     fn lifecycle_with_scratch_dir(label: &str) -> (FirecrackerLifecycle, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2492,6 +2750,7 @@ mod tests {
 
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
+            admitted_image: Default::default(),
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,

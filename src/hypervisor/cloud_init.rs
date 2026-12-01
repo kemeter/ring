@@ -25,7 +25,7 @@
 //! builds. [`CidataFormat`] picks between the two.
 
 use crate::hypervisor::error::RuntimeError;
-use crate::models::deployments::{CloudInitConfig, Deployment, EnvValue};
+use crate::models::deployments::{CloudInitConfig, Deployment, EnvValue, is_service_unit};
 use serde::Deserialize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -135,7 +135,12 @@ pub(crate) async fn build_cidata_iso(
         .config
         .as_ref()
         .and_then(|c| c.cloud_init.as_ref());
-    let mut user_data = render_user_data(&envs, mounts, net);
+    let units = deployment
+        .config
+        .as_ref()
+        .map(|c| valid_environment_units(&deployment.id, &c.environment_units))
+        .unwrap_or_default();
+    let mut user_data = render_user_data(&envs, &units, mounts, net);
     if let Some(access) = access {
         user_data.push_str(&render_access(access));
         if let Some(own) = &access.user_data {
@@ -386,12 +391,66 @@ fn render_meta_data(instance_id: &str, hostname: Option<&str>) -> String {
 /// the next boot can take them back.
 const MANAGED_KEY_MARKER: &str = "ring-managed-key";
 
-/// Run by cloud-init at every boot, before it sets users and keys up: removes
-/// the keys and sudo rules Ring gave on a previous boot, so cloud-init then
-/// sets only the current ones. A key, user or sudo right removed from the
-/// deployment is revoked at the next boot of a persistent disk, while keys
-/// added by hand in the guest are left alone.
-const REVOKE_COMMAND: &str = "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f \"$f\" ] && sed -i '/ ring-managed-key$/d' \"$f\"; done; rm -f /etc/sudoers.d/90-cloud-init-users";
+/// Run by cloud-init once per instance, before it sets users, keys and files
+/// up: removes the keys, sudo rules and service environment Ring gave a
+/// previous instance, so cloud-init then sets only the current ones. A key,
+/// user, sudo right or service removed from the deployment is revoked at the
+/// next boot of a persistent disk, while keys added by hand in the guest are
+/// left alone. Once per instance and not at every boot: cloud-init sets users
+/// and files up once per instance, so a reboot from inside the guest would
+/// otherwise lose them until the next instance.
+const RESET_COMMAND: &str = "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f \"$f\" ] && sed -i '/ ring-managed-key$/d' \"$f\"; done; rm -f /etc/sudoers.d/90-cloud-init-users";
+
+/// Where the drop-ins Ring writes live in the guest.
+const UNITS_DIR: &str = "/etc/systemd/system";
+
+/// The services whose drop-in the reset removed, one per line, for
+/// [`restart_command`] to restart in the same boot.
+const REVOKED_LIST: &str = "/run/ring/revoked-units";
+
+/// The part of the reset that revokes the service environment: records the
+/// services that had a drop-in, removes every drop-in (the one an earlier Ring
+/// gave every service included), then has systemd reload, so a service
+/// started from now on no longer gets the environment. Systemd read the
+/// drop-ins when the guest booted, before cloud-init ran: without the reload,
+/// it would keep handing the old environment to every service it starts.
+fn revoke_dropins_command() -> String {
+    format!(
+        "mkdir -p {revoked_dir}; : > {REVOKED_LIST}; \
+for d in {UNITS_DIR}/*.service.d; do [ -f \"$d/ring-env.conf\" ] && basename \"$d\" .d >> {REVOKED_LIST}; done; \
+rm -f {UNITS_DIR}/service.d/ring-env.conf {UNITS_DIR}/*.service.d/ring-env.conf; \
+if command -v systemctl >/dev/null; then systemctl daemon-reload || true; fi",
+        revoked_dir = REVOKED_LIST.rsplit_once('/').map_or("/run", |(dir, _)| dir),
+    )
+}
+
+/// The `bootcmd` entry running [`RESET_COMMAND`] and the revocation once per
+/// instance, through cloud-init's own `cloud-init-per`.
+fn reset_bootcmd() -> String {
+    format!(
+        "[cloud-init-per, instance, ring-reset, sh, -c, {}]",
+        yaml_string(&format!("{RESET_COMMAND}; {}", revoke_dropins_command()))
+    )
+}
+
+/// The first `runcmd` entry, once per instance at the end of the boot: has
+/// systemd read the drop-ins cloud-init wrote, then restarts the services
+/// that may run with the wrong environment. A listed service that started
+/// before its drop-in was read has none, and a service whose drop-in was
+/// revoked kept it: a reload changes no running process. Only running services
+/// are restarted (`try-restart`), without waiting for them (`--no-block`), so
+/// a service ordered after cloud-init cannot hold the boot.
+fn restart_command(units: &[String]) -> String {
+    let listed: String = units
+        .iter()
+        .map(|unit| format!(" {}", shell_quote(unit)))
+        .collect();
+    format!(
+        "command -v systemctl >/dev/null || exit 0; systemctl daemon-reload; \
+{{ printf '%s\\n'{listed}; cat {REVOKED_LIST} 2>/dev/null; }} | sort -u | \
+while read -r unit; do [ -n \"$unit\" ] && systemctl --no-block try-restart -- \"$unit\"; done; true"
+    )
+}
 
 /// A public key as handed to cloud-init: its comment ends with the marker.
 fn managed_key(key: &str) -> String {
@@ -479,14 +538,37 @@ MIME-Version: 1.0\n\
     )
 }
 
+/// The services of `units` the API would accept today. A deployment stored
+/// before a rule was tightened can hold a name the API now refuses, such as
+/// one whose drop-in reaches services nobody listed: that name is dropped,
+/// with a warning, rather than rendered into the guest.
+fn valid_environment_units(deployment_id: &str, units: &[String]) -> Vec<String> {
+    units
+        .iter()
+        .filter(|unit| {
+            let valid = is_service_unit(unit);
+            if !valid {
+                tracing::warn!(
+                    "deployment {deployment_id}: ignoring the environment unit {unit:?}, which Ring no longer accepts"
+                );
+            }
+            valid
+        })
+        .cloned()
+        .collect()
+}
+
 fn render_user_data(
     envs: &[(String, String)],
+    units: &[String],
     mounts: &[GuestMount],
     net: Option<&GuestNet>,
 ) -> String {
     // Two-pronged delivery to cover both worlds:
-    //   1. /etc/ring/env in KEY=value form, sourced by a systemd drop-in
-    //      (`EnvironmentFile=`) so any unit using `[Service]` picks it up.
+    //   1. /etc/ring/env in KEY=value form, read through a systemd drop-in
+    //      (`EnvironmentFile=`) by the services `config.environment_units`
+    //      names, and by them only: a service gets the secrets in its own
+    //      environment, whatever user it runs as.
     //   2. /etc/profile.d/ring-env.sh so interactive shells / scripts started
     //      manually (e.g. `ssh user@vm` then run a binary) also see them.
     //
@@ -501,9 +583,6 @@ fn render_user_data(
     let profile_script = "# Auto-generated by Ring, do not edit.\n\
         if [ -r /etc/ring/env ]; then set -a; . /etc/ring/env; set +a; fi\n";
 
-    // The systemd drop-in targets the unit users typically run their app from.
-    // We pick `multi-user.target.wants/*` indirectly via a global drop-in on
-    // `service.d/` which applies to every system service.
     let dropin = "[Service]\nEnvironmentFile=-/etc/ring/env\n";
 
     // YAML-escape the file contents by base64-encoding them. cloud-init
@@ -512,6 +591,13 @@ fn render_user_data(
     let env_b64 = base64_encode(&env_file);
     let profile_b64 = base64_encode(profile_script);
     let dropin_b64 = base64_encode(dropin);
+    let mut dropins = String::new();
+    for unit in units {
+        dropins.push_str(&format!(
+            "  - path: {}\n    permissions: '0644'\n    encoding: b64\n    content: \"{dropin_b64}\"\n",
+            yaml_string(&format!("/etc/systemd/system/{unit}.d/ring-env.conf")),
+        ));
+    }
 
     // cloud-init's `mounts:` module owns fstab; entries become persistent
     // mounts honoured at every boot. We also emit explicit `mount` commands
@@ -519,7 +605,7 @@ fn render_user_data(
     // (cloud-init runs `mounts` before `runcmd`, but the order isn't a
     // contract we want to lean on for "is the dir there yet").
     let mut mounts_block = String::new();
-    let mut runcmd_lines = String::from("  - [systemctl, daemon-reload]\n");
+    let mut runcmd_lines = format!("  - [sh, -c, {}]\n", yaml_string(&restart_command(units)));
 
     // Static network configuration on the primary NIC. We avoid declarative
     // formats (netplan, NetworkManager keyfiles, systemd-networkd dropins)
@@ -561,7 +647,7 @@ fn render_user_data(
     format!(
         "#cloud-config
 bootcmd:
-  - {revoke}
+  - {reset}
 write_files:
   - path: /etc/ring/env
     permissions: '0600'
@@ -571,13 +657,9 @@ write_files:
     permissions: '0644'
     encoding: b64
     content: \"{profile_b64}\"
-  - path: /etc/systemd/system/service.d/ring-env.conf
-    permissions: '0644'
-    encoding: b64
-    content: \"{dropin_b64}\"
-{mounts_block}runcmd:
+{dropins}{mounts_block}runcmd:
 {runcmd_lines}",
-        revoke = yaml_string(REVOKE_COMMAND),
+        reset = reset_bootcmd(),
     )
 }
 
@@ -654,10 +736,24 @@ mod tests {
         assert_eq!(base64_encode("foobar"), "Zm9vYmFy");
     }
 
+    /// A unit stored before the rule refused it never reaches the guest.
+    #[test]
+    fn a_stored_unit_the_api_now_refuses_is_dropped() {
+        let stored = vec![
+            "app.service".to_string(),
+            "worker-@blue.service".to_string(),
+            "worker@.service".to_string(),
+        ];
+        assert_eq!(
+            valid_environment_units("d1", &stored),
+            vec!["app.service".to_string()]
+        );
+    }
+
     #[test]
     fn user_data_contains_b64_env_payload() {
         let envs = vec![("FOO".to_string(), "bar".to_string())];
-        let yaml = render_user_data(&envs, &[], None);
+        let yaml = render_user_data(&envs, &[], &[], None);
         assert!(yaml.starts_with("#cloud-config"));
         assert!(yaml.contains("/etc/ring/env"));
         assert!(!yaml.contains("EnvironmentFile=-/etc/ring/env")); // dropin is base64'd
@@ -674,7 +770,7 @@ mod tests {
             hostile.to_string(),
             false,
         )];
-        let doc = render_user_data(&[], &mounts, None);
+        let doc = render_user_data(&[], &[], &mounts, None);
         let yaml: serde_norway::Value = serde_norway::from_str(&doc).expect("valid YAML");
         assert_eq!(yaml["mounts"][0][1], hostile);
         let runcmd = yaml["runcmd"].as_sequence().unwrap();
@@ -685,7 +781,7 @@ mod tests {
     fn the_world_readable_profile_holds_no_value() {
         use base64::Engine as _;
         let envs = vec![("DB_PASSWORD".to_string(), "s3cret".to_string())];
-        let doc = render_user_data(&envs, &[], None);
+        let doc = render_user_data(&envs, &[], &[], None);
         let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
         let files = yaml["write_files"].as_sequence().unwrap();
         let content = |path: &str| {
@@ -713,7 +809,7 @@ mod tests {
             GuestMount::virtiofs("bind-0".to_string(), "/data".to_string(), false),
             GuestMount::virtiofs("cfg-1".to_string(), "/etc/app".to_string(), true),
         ];
-        let yaml = render_user_data(&[], &mounts, None);
+        let yaml = render_user_data(&[], &[], &mounts, None);
         // fstab entries via cloud-init `mounts:` module
         assert!(yaml.contains("mounts:"));
         assert!(yaml.contains("\"bind-0\", \"/data\", \"virtiofs\", \"defaults\""));
@@ -726,7 +822,7 @@ mod tests {
 
     #[test]
     fn user_data_omits_mounts_block_when_empty() {
-        let yaml = render_user_data(&[], &[], None);
+        let yaml = render_user_data(&[], &[], &[], None);
         assert!(!yaml.contains("mounts:"));
         assert!(!yaml.contains("virtiofs"));
     }
@@ -739,7 +835,7 @@ mod tests {
             prefix_len: 30,
             mac: "02:11:22:33:44:55".to_string(),
         };
-        let yaml = render_user_data(&[], &[], Some(&net));
+        let yaml = render_user_data(&[], &[], &[], Some(&net));
         assert!(yaml.contains("ip addr add 10.42.5.6/30"));
         assert!(yaml.contains("ip route add default via 10.42.5.5"));
         // The probe loop tries enp0s3 / ens3 / eth0 in turn.
@@ -749,7 +845,7 @@ mod tests {
 
     #[test]
     fn user_data_omits_network_runcmd_when_no_net() {
-        let yaml = render_user_data(&[], &[], None);
+        let yaml = render_user_data(&[], &[], &[], None);
         assert!(!yaml.contains("ip addr add"));
         assert!(!yaml.contains("ip route add default"));
     }
@@ -795,12 +891,13 @@ mod tests {
         assert!(seed_needed(&persistent, false, false));
 
         // Seeded with no variable, the env file is written empty.
-        let yaml = render_user_data(&[], &[], None);
+        let yaml = render_user_data(&[], &[], &[], None);
         assert!(yaml.contains("/etc/ring/env"), "{yaml}");
     }
 
     fn empty_deployment(id: &str) -> crate::models::deployments::Deployment {
         crate::models::deployments::Deployment {
+            admitted_image: Default::default(),
             id: id.to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -1013,7 +1110,7 @@ mod tests {
 
     #[test]
     fn access_settings_extend_rings_cloud_config_as_valid_yaml() {
-        let mut doc = render_user_data(&[("A".to_string(), "1".to_string())], &[], None);
+        let mut doc = render_user_data(&[("A".to_string(), "1".to_string())], &[], &[], None);
         doc.push_str(&render_access(&access()));
 
         let yaml: serde_norway::Value = serde_norway::from_str(&doc).expect("valid YAML");
@@ -1159,25 +1256,186 @@ mod tests {
     }
 
     #[test]
-    fn every_seed_revokes_the_keys_and_sudo_rules_of_the_previous_boot() {
+    fn every_seed_revokes_what_the_previous_instance_was_given_once_per_instance() {
         // Even without any cloud_init: removing it must revoke everything.
-        let doc = render_user_data(&[], &[], None);
+        let doc = render_user_data(&[], &[], &[], None);
         let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
-        let bootcmd = yaml["bootcmd"][0].as_str().expect("a revoke command");
-        assert!(bootcmd.contains(MANAGED_KEY_MARKER), "{bootcmd}");
+        let entry: Vec<&str> = yaml["bootcmd"][0]
+            .as_sequence()
+            .expect("an argv")
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        // Once per instance: a reboot from inside the guest keeps the keys
+        // and files cloud-init set up once for this instance.
+        assert_eq!(
+            entry[..5],
+            ["cloud-init-per", "instance", "ring-reset", "sh", "-c"]
+        );
+        let reset = entry[5];
+        assert!(reset.contains(MANAGED_KEY_MARKER), "{reset}");
+        assert!(reset.contains("/home/*/.ssh/authorized_keys"), "{reset}");
         assert!(
-            bootcmd.contains("/home/*/.ssh/authorized_keys"),
-            "{bootcmd}"
+            reset.contains("/etc/sudoers.d/90-cloud-init-users"),
+            "{reset}"
         );
         assert!(
-            bootcmd.contains("rm -f /etc/sudoers.d/90-cloud-init-users"),
-            "{bootcmd}"
+            reset.contains("/etc/systemd/system/service.d/ring-env.conf"),
+            "the drop-in earlier versions gave every service: {reset}"
+        );
+        assert!(
+            reset.contains("/etc/systemd/system/*.service.d/ring-env.conf"),
+            "{reset}"
         );
     }
 
     #[test]
+    fn only_the_listed_services_get_the_environment() {
+        let units = vec!["app.service".to_string(), "worker@1.service".to_string()];
+        let dropins = |units: &[String]| -> Vec<String> {
+            let doc = render_user_data(&[("K".to_string(), "v".to_string())], units, &[], None);
+            let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
+            yaml["write_files"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|f| f["path"].as_str().unwrap().to_string())
+                .filter(|path| path.starts_with("/etc/systemd/"))
+                .collect()
+        };
+        assert_eq!(
+            dropins(&units),
+            [
+                "/etc/systemd/system/app.service.d/ring-env.conf",
+                "/etc/systemd/system/worker@1.service.d/ring-env.conf"
+            ]
+        );
+        assert!(dropins(&[]).is_empty());
+    }
+
+    /// A scratch guest for the revocation and restart scripts: the units
+    /// directory and the revoked list under it, and a `systemctl` that logs
+    /// its arguments.
+    struct FakeGuest(std::path::PathBuf);
+
+    impl FakeGuest {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ring-guest-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("units")).unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let systemctl = dir.join("bin/systemctl");
+            crate::fixtures::write_executable(
+                &systemctl,
+                &format!(
+                    "#!/bin/sh\necho \"$*\" >> {}\n",
+                    dir.join("calls").display()
+                ),
+            );
+            FakeGuest(dir)
+        }
+
+        /// Run `script` with the guest's paths in place of the real ones.
+        fn run(&self, script: &str) -> Vec<String> {
+            let script = script
+                .replace(UNITS_DIR, &self.0.join("units").to_string_lossy())
+                .replace(REVOKED_LIST, &self.0.join("run/revoked").to_string_lossy())
+                .replace("/run/ring", &self.0.join("run").to_string_lossy());
+            let path = format!(
+                "{}:{}",
+                self.0.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script}");
+            std::fs::read_to_string(self.0.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn dropin(&self, unit: &str) -> std::path::PathBuf {
+            self.0.join("units").join(format!("{unit}.d/ring-env.conf"))
+        }
+    }
+
+    impl Drop for FakeGuest {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The services that had a drop-in lose it and are recorded for a
+    /// restart, and systemd reloads at once: it read the drop-ins at boot.
+    #[test]
+    fn the_revocation_records_the_services_and_reloads_systemd() {
+        let guest = FakeGuest::new();
+        for unit in ["old.service", "app.service", "service"] {
+            std::fs::create_dir_all(guest.dropin(unit).parent().unwrap()).unwrap();
+            std::fs::write(guest.dropin(unit), "[Service]\n").unwrap();
+        }
+
+        let calls = guest.run(&revoke_dropins_command());
+
+        for unit in ["old.service", "app.service", "service"] {
+            assert!(!guest.dropin(unit).exists(), "{unit} kept its drop-in");
+        }
+        let mut revoked: Vec<String> = std::fs::read_to_string(guest.0.join("run/revoked"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        revoked.sort();
+        assert_eq!(revoked, ["app.service", "old.service"]);
+        assert_eq!(calls, ["daemon-reload"]);
+    }
+
+    /// At the end of the boot, systemd reads the new drop-ins, then every
+    /// listed or revoked service that already runs is restarted once.
+    #[test]
+    fn the_listed_and_revoked_services_are_restarted_after_a_reload() {
+        let guest = FakeGuest::new();
+        std::fs::create_dir_all(guest.0.join("run")).unwrap();
+        std::fs::write(guest.0.join("run/revoked"), "old.service\napp.service\n").unwrap();
+        let units = vec!["app.service".to_string(), "worker@1.service".to_string()];
+
+        let calls = guest.run(&restart_command(&units));
+
+        assert_eq!(calls[0], "daemon-reload");
+        let mut restarted = calls[1..].to_vec();
+        restarted.sort();
+        assert_eq!(
+            restarted,
+            [
+                "--no-block try-restart -- app.service",
+                "--no-block try-restart -- old.service",
+                "--no-block try-restart -- worker@1.service",
+            ]
+        );
+    }
+
+    /// The rendered user-data runs the revocation in `bootcmd`, before
+    /// cloud-init writes the drop-ins, and the restart first in `runcmd`.
+    #[test]
+    fn the_user_data_revokes_early_and_restarts_after_writing_the_dropins() {
+        let units = vec!["app.service".to_string()];
+        let doc = render_user_data(&[("K".to_string(), "v".to_string())], &units, &[], None);
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
+        let bootcmd = yaml["bootcmd"][0][5].as_str().unwrap();
+        assert!(bootcmd.ends_with(&revoke_dropins_command()), "{bootcmd}");
+        let runcmd = yaml["runcmd"][0].as_sequence().unwrap();
+        assert_eq!(runcmd[0].as_str(), Some("sh"));
+        assert_eq!(runcmd[2].as_str(), Some(restart_command(&units).as_str()));
+    }
+
+    #[test]
     fn an_empty_environment_still_writes_string_contents() {
-        let doc = render_user_data(&[], &[], None);
+        let doc = render_user_data(&[], &[], &[], None);
         let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
         for file in yaml["write_files"].as_sequence().unwrap() {
             assert!(file["content"].is_string(), "{doc}");
