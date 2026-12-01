@@ -340,15 +340,26 @@ pub(crate) async fn execute(
                 ch_runtime_config.socket_dir,
                 ch_runtime_config.seccomp,
             );
-            let ch_lifecycle = CloudHypervisorLifecycle::new(ch_runtime_config);
+            let ch_lifecycle = Arc::new(CloudHypervisorLifecycle::new(ch_runtime_config));
             // Before the first pass: an instance started by a Ring without
-            // owner files is otherwise seen by no deployment.
-            match crate::models::deployments::ids_by_runtime(&pool, "cloud-hypervisor").await {
-                Ok(ids) => ch_lifecycle.adopt_ownerless_instances(&ids).await,
-                Err(e) => warn!("cannot load the Cloud Hypervisor deployments: {}", e),
+            // owner files is otherwise seen by no deployment. A pass cut short
+            // is retried until one completes; meanwhile such an instance fails
+            // the observation of the deployments it may belong to.
+            if !ch_lifecycle.adopt_ownerless_instances_from(&pool).await {
+                let lifecycle = Arc::clone(&ch_lifecycle);
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        if lifecycle.adopt_ownerless_instances_from(&pool).await {
+                            info!("instances started before owner files adopted");
+                            break;
+                        }
+                    }
+                });
             }
             _ch_log_rotator = Some(ch_lifecycle.spawn_console_log_rotator());
-            runtimes_map.insert("cloud-hypervisor".to_string(), Arc::new(ch_lifecycle));
+            runtimes_map.insert("cloud-hypervisor".to_string(), ch_lifecycle);
         } else {
             let reason = format!(
                 "binary '{}' could not be found",
