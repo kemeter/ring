@@ -267,10 +267,11 @@ pub(crate) const MAX_ENVIRONMENT_UNITS: usize = 32;
 /// Whether `name` is a systemd service unit name, which Ring turns into the
 /// directory `/etc/systemd/system/<name>.d/` of the guest: ASCII letters,
 /// digits and `:_.@-\\`, ending in `.service`, at most 253 bytes so `<name>.d`
-/// is a valid file name. A template (`x@.service`) or a stem ending in `-`
-/// (`x-.service`) is refused: systemd applies their drop-ins to every instance
-/// of the template, or to every service whose name starts with `x-`, which
-/// would hand the environment to services nobody listed.
+/// is a valid file name. A template (`x@.service`), a stem ending in `-`
+/// (`x-.service`) or an instance whose template part ends in `-`
+/// (`x-@a.service`) is refused: systemd applies their drop-ins to every
+/// instance of the template, or to every service whose name starts with `x-`,
+/// which would hand the environment to services nobody listed.
 pub(crate) fn is_service_unit(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".service") else {
         return false;
@@ -279,6 +280,9 @@ pub(crate) fn is_service_unit(name: &str) -> bool {
         && !stem.is_empty()
         && !stem.starts_with(['.', '-'])
         && !stem.ends_with(['@', '-'])
+        && !stem
+            .split_once('@')
+            .is_some_and(|(prefix, _)| prefix.ends_with('-'))
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b":_.@-\\".contains(&b))

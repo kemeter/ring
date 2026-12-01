@@ -75,7 +75,8 @@ const DROPIN_NAME: &str = "ring-env.conf";
 
 /// Whether `name` is a systemd service name Ring may make a directory of:
 /// the rule the server applies to `config.environment_units`. A template
-/// (`x@.service`) or a stem ending in `-` (`x-.service`) is refused: systemd
+/// (`x@.service`), a stem ending in `-` (`x-.service`) or an instance whose
+/// template part ends in `-` (`x-@a.service`) is refused: systemd
 /// applies their drop-ins to every instance of the template, or to every
 /// service whose name starts with `x-`, which would hand the environment to
 /// services nobody listed. At most 253 bytes, so `<name>.d` is a valid file
@@ -88,6 +89,9 @@ fn is_service_unit(name: &str) -> bool {
         && !stem.is_empty()
         && !stem.starts_with(['.', '-'])
         && !stem.ends_with(['@', '-'])
+        && !stem
+            .split_once('@')
+            .is_some_and(|(prefix, _)| prefix.ends_with('-'))
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b":_.@-\\".contains(&b))
@@ -298,12 +302,18 @@ mod tests {
         let root = Path::new("/nonexistent-root");
         let long = format!("{}.service", "a".repeat(246));
         assert_eq!(long.len(), 254);
-        for unit in ["worker@.service", "worker-.service", long.as_str()] {
+        for unit in [
+            "worker@.service",
+            "worker-.service",
+            "worker-@blue.service",
+            long.as_str(),
+        ] {
             let err = write_env(root, &[], &[unit.to_string()]).unwrap_err();
             assert!(err.contains("refusing"), "{unit}: {err}");
         }
         assert!(is_service_unit("worker@1.service"));
         assert!(is_service_unit("worker-a.service"));
+        assert!(is_service_unit("worker-a@blue-1.service"));
         assert!(is_service_unit(&long[1..]));
     }
 

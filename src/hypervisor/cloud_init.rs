@@ -25,7 +25,7 @@
 //! builds. [`CidataFormat`] picks between the two.
 
 use crate::hypervisor::error::RuntimeError;
-use crate::models::deployments::{CloudInitConfig, Deployment, EnvValue};
+use crate::models::deployments::{CloudInitConfig, Deployment, EnvValue, is_service_unit};
 use serde::Deserialize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -138,9 +138,9 @@ pub(crate) async fn build_cidata_iso(
     let units = deployment
         .config
         .as_ref()
-        .map(|c| c.environment_units.as_slice())
+        .map(|c| valid_environment_units(&deployment.id, &c.environment_units))
         .unwrap_or_default();
-    let mut user_data = render_user_data(&envs, units, mounts, net);
+    let mut user_data = render_user_data(&envs, &units, mounts, net);
     if let Some(access) = access {
         user_data.push_str(&render_access(access));
         if let Some(own) = &access.user_data {
@@ -538,6 +538,26 @@ MIME-Version: 1.0\n\
     )
 }
 
+/// The services of `units` the API would accept today. A deployment stored
+/// before a rule was tightened can hold a name the API now refuses, such as
+/// one whose drop-in reaches services nobody listed: that name is dropped,
+/// with a warning, rather than rendered into the guest.
+fn valid_environment_units(deployment_id: &str, units: &[String]) -> Vec<String> {
+    units
+        .iter()
+        .filter(|unit| {
+            let valid = is_service_unit(unit);
+            if !valid {
+                tracing::warn!(
+                    "deployment {deployment_id}: ignoring the environment unit {unit:?}, which Ring no longer accepts"
+                );
+            }
+            valid
+        })
+        .cloned()
+        .collect()
+}
+
 fn render_user_data(
     envs: &[(String, String)],
     units: &[String],
@@ -714,6 +734,20 @@ mod tests {
         assert_eq!(base64_encode("foob"), "Zm9vYg==");
         assert_eq!(base64_encode("fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode("foobar"), "Zm9vYmFy");
+    }
+
+    /// A unit stored before the rule refused it never reaches the guest.
+    #[test]
+    fn a_stored_unit_the_api_now_refuses_is_dropped() {
+        let stored = vec![
+            "app.service".to_string(),
+            "worker-@blue.service".to_string(),
+            "worker@.service".to_string(),
+        ];
+        assert_eq!(
+            valid_environment_units("d1", &stored),
+            vec!["app.service".to_string()]
+        );
     }
 
     #[test]

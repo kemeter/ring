@@ -6369,6 +6369,10 @@ mod tests {
                 "deployment.config.environment_units.invalid",
             ),
             (
+                vm_with_environment_units(json!(["worker-@blue.service"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
                 vm_with_environment_units(json!([format!("{}.service", "a".repeat(246))])),
                 "deployment.config.environment_units.invalid",
             ),
