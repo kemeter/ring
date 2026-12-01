@@ -87,10 +87,23 @@ impl VmImage {
         self.id
     }
 
-    /// Whether the image is a squashfs, from its magic number.
-    pub(crate) fn is_squashfs(&self) -> bool {
+    /// Whether the image is a squashfs, from its magic number. An image
+    /// shorter than the magic number is not one. Fails when the magic
+    /// number cannot be read: an I/O error, or a file cut short under the
+    /// read, says nothing of what the image is.
+    pub(crate) fn is_squashfs(&self) -> std::io::Result<bool> {
         let mut magic = [0u8; 4];
-        self.file.read_exact_at(&mut magic, 0).is_ok() && &magic == b"hsqs"
+        match self.file.read_exact_at(&mut magic, 0) {
+            Ok(()) => Ok(&magic == b"hsqs"),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if file_size(&self.file)? < magic.len() as u64 {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The path under which a process started with [`Self::pass_to`] opens
@@ -408,16 +421,30 @@ mod tests {
         let s = Scratch::new();
         let squashfs = s.file("root.squashfs", b"hsqs and the rest");
         let ext4 = s.file("root.ext4", b"not a squashfs");
-        assert!(
-            VmImage::open(&squashfs, &AdmittedImage::Any)
+        let tiny = s.file("tiny", b"hs");
+        let probe = |path: &str| {
+            VmImage::open(path, &AdmittedImage::Any)
                 .unwrap()
                 .is_squashfs()
-        );
-        assert!(
-            !VmImage::open(&ext4, &AdmittedImage::Any)
-                .unwrap()
-                .is_squashfs()
-        );
+        };
+        assert!(probe(&squashfs).unwrap());
+        assert!(!probe(&ext4).unwrap());
+        assert!(!probe(&tiny).unwrap());
+    }
+
+    /// A header that cannot be read is an error, not an image that is not a
+    /// squashfs: here a directory, which opens but cannot be read.
+    #[test]
+    fn an_unreadable_header_fails_the_probe() {
+        let s = Scratch::new();
+        let dir = s.path("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let image = VmImage {
+            file: std::fs::File::open(&dir).unwrap(),
+            real: dir.clone(),
+            id: crate::hypervisor::persistent_disk::disk_id(&dir).unwrap(),
+        };
+        assert!(image.is_squashfs().is_err());
     }
 
     #[tokio::test]

@@ -502,7 +502,12 @@ impl FirecrackerLifecycle {
             .config
             .as_ref()
             .is_some_and(|c| c.persistent_disk);
-        let squashfs = image.is_squashfs();
+        let squashfs = image.is_squashfs().map_err(|e| {
+            RuntimeError::InstanceCreationFailed(format!(
+                "cannot read the header of '{}': {}",
+                deployment.image, e
+            ))
+        })?;
         // The API refuses it too, but the image may have changed since.
         if squashfs
             && deployment

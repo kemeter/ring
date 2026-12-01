@@ -996,15 +996,19 @@ fn validate_image_content(
         return;
     }
     // An image that cannot be opened as admitted (missing, swapped since
-    // admission) is refused, not taken for one that is not a squashfs: the
-    // boot would fail after a redeploy removed the deployment it replaces.
-    // The violation stays generic, so it tells nothing of the file.
-    let squashfs = match crate::hypervisor::image::VmImage::open(&input.image, admitted) {
-        Ok(image) => image.is_squashfs(),
-        Err(_) => {
+    // admission), or whose header cannot be read, is refused, not taken for
+    // one that is not a squashfs: the boot would fail after a redeploy
+    // removed the deployment it replaces. The violation stays generic, so it
+    // tells nothing of the file.
+    let probed = crate::hypervisor::image::VmImage::open(&input.image, admitted)
+        .ok()
+        .and_then(|image| image.is_squashfs().ok());
+    let squashfs = match probed {
+        Some(squashfs) => squashfs,
+        None => {
             errors.push(Violation::new(
                 "image",
-                "the image cannot be opened as admitted",
+                "the image cannot be opened as admitted, or read",
                 "deployment.image.unavailable",
             ));
             return;
@@ -6317,6 +6321,32 @@ mod tests {
             !violations.is_empty(),
             "the squashfs is refused when it may be read"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An image shorter than the squashfs magic number is simply not a
+    /// squashfs: its header was read whole, and it is not refused as
+    /// unavailable.
+    #[test]
+    fn an_image_shorter_than_the_magic_number_is_not_a_squashfs() {
+        use crate::models::security_level::AdmittedImage;
+        let dir = std::env::temp_dir().join(format!("ring-probe-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("tiny.img");
+        std::fs::write(&image, b"hs").unwrap();
+        let deployment: deployments::Deployment = serde_json::from_value(json!({
+            "id": "d", "created_at": "", "updated_at": null, "status": "pending",
+            "reason": null, "message": null, "restart_count": 0,
+            "namespace": "ns", "name": "vm", "image": image.to_string_lossy(),
+            "config": { "cloud_init": { "hostname": "vm" } },
+            "runtime": "firecracker", "kind": "worker", "replicas": 1,
+            "command": [], "labels": {}, "environment": {}, "volumes": "[]"
+        }))
+        .unwrap();
+
+        let mut violations = ViolationList::new();
+        validate_image_content(&deployment, &AdmittedImage::Any, &mut violations);
+        assert!(violations.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
