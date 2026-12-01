@@ -74,14 +74,20 @@ const SERVICE_DROPIN: &str = "[Service]\nEnvironmentFile=-/etc/ring/env\n";
 const DROPIN_NAME: &str = "ring-env.conf";
 
 /// Whether `name` is a systemd service name Ring may make a directory of:
-/// the rule the server applies to `config.environment_units`.
+/// the rule the server applies to `config.environment_units`. A template
+/// (`x@.service`) or a stem ending in `-` (`x-.service`) is refused: systemd
+/// applies their drop-ins to every instance of the template, or to every
+/// service whose name starts with `x-`, which would hand the environment to
+/// services nobody listed. At most 253 bytes, so `<name>.d` is a valid file
+/// name.
 fn is_service_unit(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".service") else {
         return false;
     };
-    name.len() <= 255
+    name.len() <= 253
         && !stem.is_empty()
         && !stem.starts_with(['.', '-'])
+        && !stem.ends_with(['@', '-'])
         && stem
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b":_.@-\\".contains(&b))
@@ -89,18 +95,29 @@ fn is_service_unit(name: &str) -> bool {
 
 /// Remove the drop-ins an earlier boot left in the root, the one an earlier
 /// Ring gave every service included, so only the services named now get the
-/// environment.
-fn remove_dropins(root: &Path) {
-    let units = root.join("etc/systemd/system");
-    let _ = std::fs::remove_file(units.join("service.d").join(DROPIN_NAME));
-    let Ok(entries) = std::fs::read_dir(&units) else {
-        return;
+/// environment. Any failure other than a drop-in already gone is an error:
+/// the new environment must not be written while an old drop-in still hands
+/// it to a service.
+fn remove_dropins(root: &Path) -> Result<(), String> {
+    let remove = |path: &Path| match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {}", path.display(), e)),
     };
-    for entry in entries.flatten() {
+    let units = root.join("etc/systemd/system");
+    remove(&units.join("service.d").join(DROPIN_NAME))?;
+    let entries = match std::fs::read_dir(&units) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {}", units.display(), e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {}", units.display(), e))?;
         if entry.file_name().to_string_lossy().ends_with(".service.d") {
-            let _ = std::fs::remove_file(entry.path().join(DROPIN_NAME));
+            remove(&entry.path().join(DROPIN_NAME))?;
         }
     }
+    Ok(())
 }
 
 /// Write the environment files under `root`, the guest's future root: the
@@ -116,7 +133,7 @@ pub(crate) fn write_env(
     if let Some(unit) = units.iter().find(|unit| !is_service_unit(unit)) {
         return Err(format!("refusing the service name {unit:?}"));
     }
-    remove_dropins(root);
+    remove_dropins(root)?;
     let mut files: Vec<(String, String, u32)> = vec![
         ("etc/ring/env".to_string(), env_file(env), 0o600),
         (
@@ -272,6 +289,45 @@ mod tests {
             let err = write_env(root, &[], &[unit.to_string()]).unwrap_err();
             assert!(err.contains("refusing"), "{unit}: {err}");
         }
+    }
+
+    /// A drop-in of a template or of a `x-` prefix applies to services that
+    /// were not listed, and `<name>.d` must still be a valid file name.
+    #[test]
+    fn a_service_name_must_name_one_service() {
+        let root = Path::new("/nonexistent-root");
+        let long = format!("{}.service", "a".repeat(246));
+        assert_eq!(long.len(), 254);
+        for unit in ["worker@.service", "worker-.service", long.as_str()] {
+            let err = write_env(root, &[], &[unit.to_string()]).unwrap_err();
+            assert!(err.contains("refusing"), "{unit}: {err}");
+        }
+        assert!(is_service_unit("worker@1.service"));
+        assert!(is_service_unit("worker-a.service"));
+        assert!(is_service_unit(&long[1..]));
+    }
+
+    /// An old drop-in that cannot be removed keeps the new environment from
+    /// being written, since that drop-in would hand it to its service.
+    #[test]
+    fn the_environment_is_not_written_while_an_old_dropin_stays() {
+        let root = std::env::temp_dir().join(format!("ring-init-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A directory in place of the drop-in: unlink fails, and not with
+        // "not found".
+        std::fs::create_dir_all(root.join("etc/systemd/system/old.service.d/ring-env.conf"))
+            .unwrap();
+
+        let err = write_env(
+            &root,
+            &[("K".to_string(), "v".to_string())],
+            &["app.service".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot remove"), "{err}");
+        assert!(!root.join("etc/ring/env").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

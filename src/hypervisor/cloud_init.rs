@@ -399,14 +399,56 @@ const MANAGED_KEY_MARKER: &str = "ring-managed-key";
 /// left alone. Once per instance and not at every boot: cloud-init sets users
 /// and files up once per instance, so a reboot from inside the guest would
 /// otherwise lose them until the next instance.
-const RESET_COMMAND: &str = "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f \"$f\" ] && sed -i '/ ring-managed-key$/d' \"$f\"; done; rm -f /etc/sudoers.d/90-cloud-init-users /etc/systemd/system/service.d/ring-env.conf /etc/systemd/system/*.service.d/ring-env.conf";
+const RESET_COMMAND: &str = "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do [ -f \"$f\" ] && sed -i '/ ring-managed-key$/d' \"$f\"; done; rm -f /etc/sudoers.d/90-cloud-init-users";
 
-/// The `bootcmd` entry running [`RESET_COMMAND`] once per instance, through
-/// cloud-init's own `cloud-init-per`.
+/// Where the drop-ins Ring writes live in the guest.
+const UNITS_DIR: &str = "/etc/systemd/system";
+
+/// The services whose drop-in the reset removed, one per line, for
+/// [`restart_command`] to restart in the same boot.
+const REVOKED_LIST: &str = "/run/ring/revoked-units";
+
+/// The part of the reset that revokes the service environment: records the
+/// services that had a drop-in, removes every drop-in (the one an earlier Ring
+/// gave every service included), then has systemd reload, so a service
+/// started from now on no longer gets the environment. Systemd read the
+/// drop-ins when the guest booted, before cloud-init ran: without the reload,
+/// it would keep handing the old environment to every service it starts.
+fn revoke_dropins_command() -> String {
+    format!(
+        "mkdir -p {revoked_dir}; : > {REVOKED_LIST}; \
+for d in {UNITS_DIR}/*.service.d; do [ -f \"$d/ring-env.conf\" ] && basename \"$d\" .d >> {REVOKED_LIST}; done; \
+rm -f {UNITS_DIR}/service.d/ring-env.conf {UNITS_DIR}/*.service.d/ring-env.conf; \
+if command -v systemctl >/dev/null; then systemctl daemon-reload || true; fi",
+        revoked_dir = REVOKED_LIST.rsplit_once('/').map_or("/run", |(dir, _)| dir),
+    )
+}
+
+/// The `bootcmd` entry running [`RESET_COMMAND`] and the revocation once per
+/// instance, through cloud-init's own `cloud-init-per`.
 fn reset_bootcmd() -> String {
     format!(
         "[cloud-init-per, instance, ring-reset, sh, -c, {}]",
-        yaml_string(RESET_COMMAND)
+        yaml_string(&format!("{RESET_COMMAND}; {}", revoke_dropins_command()))
+    )
+}
+
+/// The first `runcmd` entry, once per instance at the end of the boot: has
+/// systemd read the drop-ins cloud-init wrote, then restarts the services
+/// that may run with the wrong environment. A listed service that started
+/// before its drop-in was read has none, and a service whose drop-in was
+/// revoked kept it: a reload changes no running process. Only running services
+/// are restarted (`try-restart`), without waiting for them (`--no-block`), so
+/// a service ordered after cloud-init cannot hold the boot.
+fn restart_command(units: &[String]) -> String {
+    let listed: String = units
+        .iter()
+        .map(|unit| format!(" {}", shell_quote(unit)))
+        .collect();
+    format!(
+        "command -v systemctl >/dev/null || exit 0; systemctl daemon-reload; \
+{{ printf '%s\\n'{listed}; cat {REVOKED_LIST} 2>/dev/null; }} | sort -u | \
+while read -r unit; do [ -n \"$unit\" ] && systemctl --no-block try-restart -- \"$unit\"; done; true"
     )
 }
 
@@ -543,7 +585,7 @@ fn render_user_data(
     // (cloud-init runs `mounts` before `runcmd`, but the order isn't a
     // contract we want to lean on for "is the dir there yet").
     let mut mounts_block = String::new();
-    let mut runcmd_lines = String::from("  - [systemctl, daemon-reload]\n");
+    let mut runcmd_lines = format!("  - [sh, -c, {}]\n", yaml_string(&restart_command(units)));
 
     // Static network configuration on the primary NIC. We avoid declarative
     // formats (netplan, NetworkManager keyfiles, systemd-networkd dropins)
@@ -1235,6 +1277,129 @@ mod tests {
             ]
         );
         assert!(dropins(&[]).is_empty());
+    }
+
+    /// A scratch guest for the revocation and restart scripts: the units
+    /// directory and the revoked list under it, and a `systemctl` that logs
+    /// its arguments.
+    struct FakeGuest(std::path::PathBuf);
+
+    impl FakeGuest {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ring-guest-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(dir.join("units")).unwrap();
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let systemctl = dir.join("bin/systemctl");
+            std::fs::write(
+                &systemctl,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> {}\n",
+                    dir.join("calls").display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FakeGuest(dir)
+        }
+
+        /// Run `script` with the guest's paths in place of the real ones.
+        fn run(&self, script: &str) -> Vec<String> {
+            let script = script
+                .replace(UNITS_DIR, &self.0.join("units").to_string_lossy())
+                .replace(REVOKED_LIST, &self.0.join("run/revoked").to_string_lossy())
+                .replace("/run/ring", &self.0.join("run").to_string_lossy());
+            let path = format!(
+                "{}:{}",
+                self.0.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script}");
+            std::fs::read_to_string(self.0.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn dropin(&self, unit: &str) -> std::path::PathBuf {
+            self.0.join("units").join(format!("{unit}.d/ring-env.conf"))
+        }
+    }
+
+    impl Drop for FakeGuest {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The services that had a drop-in lose it and are recorded for a
+    /// restart, and systemd reloads at once: it read the drop-ins at boot.
+    #[test]
+    fn the_revocation_records_the_services_and_reloads_systemd() {
+        let guest = FakeGuest::new();
+        for unit in ["old.service", "app.service", "service"] {
+            std::fs::create_dir_all(guest.dropin(unit).parent().unwrap()).unwrap();
+            std::fs::write(guest.dropin(unit), "[Service]\n").unwrap();
+        }
+
+        let calls = guest.run(&revoke_dropins_command());
+
+        for unit in ["old.service", "app.service", "service"] {
+            assert!(!guest.dropin(unit).exists(), "{unit} kept its drop-in");
+        }
+        let mut revoked: Vec<String> = std::fs::read_to_string(guest.0.join("run/revoked"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        revoked.sort();
+        assert_eq!(revoked, ["app.service", "old.service"]);
+        assert_eq!(calls, ["daemon-reload"]);
+    }
+
+    /// At the end of the boot, systemd reads the new drop-ins, then every
+    /// listed or revoked service that already runs is restarted once.
+    #[test]
+    fn the_listed_and_revoked_services_are_restarted_after_a_reload() {
+        let guest = FakeGuest::new();
+        std::fs::create_dir_all(guest.0.join("run")).unwrap();
+        std::fs::write(guest.0.join("run/revoked"), "old.service\napp.service\n").unwrap();
+        let units = vec!["app.service".to_string(), "worker@1.service".to_string()];
+
+        let calls = guest.run(&restart_command(&units));
+
+        assert_eq!(calls[0], "daemon-reload");
+        let mut restarted = calls[1..].to_vec();
+        restarted.sort();
+        assert_eq!(
+            restarted,
+            [
+                "--no-block try-restart -- app.service",
+                "--no-block try-restart -- old.service",
+                "--no-block try-restart -- worker@1.service",
+            ]
+        );
+    }
+
+    /// The rendered user-data runs the revocation in `bootcmd`, before
+    /// cloud-init writes the drop-ins, and the restart first in `runcmd`.
+    #[test]
+    fn the_user_data_revokes_early_and_restarts_after_writing_the_dropins() {
+        let units = vec!["app.service".to_string()];
+        let doc = render_user_data(&[("K".to_string(), "v".to_string())], &units, &[], None);
+        let yaml: serde_norway::Value = serde_norway::from_str(&doc).unwrap();
+        let bootcmd = yaml["bootcmd"][0][5].as_str().unwrap();
+        assert!(bootcmd.ends_with(&revoke_dropins_command()), "{bootcmd}");
+        let runcmd = yaml["runcmd"][0].as_sequence().unwrap();
+        assert_eq!(runcmd[0].as_str(), Some("sh"));
+        assert_eq!(runcmd[2].as_str(), Some(restart_command(&units).as_str()));
     }
 
     #[test]

@@ -953,6 +953,9 @@ fn validate_environment_units(input: &DeploymentInput, errors: &mut ViolationLis
             format!("at most {MAX_ENVIRONMENT_UNITS} services"),
             "deployment.config.environment_units.too_many",
         ));
+        // The list is refused anyway: checking each name against the others
+        // would only cost time on a list of any length.
+        return;
     }
     for (index, unit) in units.iter().enumerate() {
         if !is_service_unit(unit) {
@@ -6282,6 +6285,18 @@ mod tests {
             ),
             (
                 vm_with_environment_units(json!(["app.socket"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
+                vm_with_environment_units(json!(["worker@.service"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
+                vm_with_environment_units(json!(["worker-.service"])),
+                "deployment.config.environment_units.invalid",
+            ),
+            (
+                vm_with_environment_units(json!([format!("{}.service", "a".repeat(246))])),
                 "deployment.config.environment_units.invalid",
             ),
             (

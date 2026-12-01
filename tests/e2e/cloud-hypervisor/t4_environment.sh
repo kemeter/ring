@@ -37,6 +37,8 @@ deployments:
     environment:
       RING_TEST_VAR: "hello-from-ring"
       LOG_LEVEL: "debug"
+    config:
+      environment_units: ["app.service"]
     resources:
       limits:
         cpu: "1"
@@ -87,14 +89,19 @@ if [ ! -f "$EXTRACT_DIR/meta-data" ]; then
 fi
 log "user-data and meta-data extracted"
 
-# user-data must declare /etc/ring/env, /etc/profile.d/ring-env.sh and the
-# systemd drop-in.
-for path in "/etc/ring/env" "/etc/profile.d/ring-env.sh" "/etc/systemd/system/service.d/ring-env.conf"; do
-  if ! grep -qF "$path" "$EXTRACT_DIR/user-data"; then
+# user-data must write /etc/ring/env, /etc/profile.d/ring-env.sh and the
+# drop-in of the listed service only. Matched as `path:` entries of
+# write_files: the drop-in paths also appear in the commands that remove them.
+for path in "/etc/ring/env" "/etc/profile.d/ring-env.sh" "/etc/systemd/system/app.service.d/ring-env.conf"; do
+  if ! grep -qE "^  - path: \"?${path//./\\.}\"?$" "$EXTRACT_DIR/user-data"; then
     cat "$EXTRACT_DIR/user-data" >&2
-    fail "user-data is missing path '$path'"
+    fail "user-data does not write '$path'"
   fi
 done
+if grep -qE '^  - path: "?/etc/systemd/system/service\.d/' "$EXTRACT_DIR/user-data"; then
+  cat "$EXTRACT_DIR/user-data" >&2
+  fail "user-data writes the drop-in that gives every service the environment"
+fi
 log "user-data references all expected files"
 
 # The KEY=value payload is base64-encoded inside user-data. Decode all base64

@@ -640,8 +640,9 @@ deployments:
 ```
 
 - No other service gets the environment. A service holds it in its own environment, readable by the user it runs as, so a secret given to every service would reach the image's unprivileged daemons too.
-- Each name is a systemd service, ending in `.service` (`app.service`, `worker@1.service`). A service can also read `/etc/ring/env` itself with its own `EnvironmentFile=`.
+- Each name is one systemd service, ending in `.service` (`app.service`, `worker@1.service`), of at most 253 bytes. A template (`worker@.service`) or a name ending in `-` before `.service` (`worker-.service`) is refused: systemd applies such a drop-in to every instance of the template, or to every service whose name starts with `worker-`. A service can also read `/etc/ring/env` itself with its own `EnvironmentFile=`.
 - A service removed from the list loses its drop-in at the next boot of a new instance.
+- With cloud-init (an ext4 image), the drop-ins are written while the guest boots, after systemd has read its units. At the end of the first boot of each instance, Ring's cloud-config has systemd reload them and restarts, if it already runs, each listed service and each one whose drop-in was removed, so none keeps the environment of the previous instance or runs without its own. A squashfs image on Firecracker gets its drop-ins from `ring-init`, before systemd starts.
 
 ### `restart_interval`: replace instances on a schedule
 
