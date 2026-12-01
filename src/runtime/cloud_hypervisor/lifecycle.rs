@@ -117,34 +117,80 @@ fn split_instance_file(name: &str) -> Option<(&str, &str)> {
     (dot > 0).then(|| name.split_at(dot))
 }
 
-/// Where [`write_new_file`] stages the content of `path`.
+/// The suffix of the files [`write_new_file`] stages content in.
+const STAGING_SUFFIX: &str = ".tmp";
+
+/// A staging file of its own for one [`write_new_file`] of `path`:
+/// `<path>.<uuid>.tmp`.
 fn new_file_staging(path: &Path) -> PathBuf {
     let mut staging = path.as_os_str().to_os_string();
-    staging.push(".tmp");
+    staging.push(format!(
+        ".{}{STAGING_SUFFIX}",
+        uuid::Uuid::new_v4().simple()
+    ));
     PathBuf::from(staging)
+}
+
+/// Remove what [`write_new_file`] of `path` left after a crash: its staging
+/// files, and the fixed `<path>.tmp` an earlier Ring staged in.
+async fn remove_new_file_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let _ = tokio::fs::remove_file(dir.join(format!("{name}{STAGING_SUFFIX}"))).await;
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let prefix = format!("{name}.");
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else {
+            continue;
+        };
+        if file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(STAGING_SUFFIX))
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 /// Create `path` holding `content`, whole or not at all, and never over an
 /// existing file (`AlreadyExists`): the content is written and synced under
 /// another name first, then linked to `path`, so a crash never leaves it
-/// empty or cut short.
+/// empty or cut short. The staging file is created anew under a name of its
+/// own, never opened as it exists: one a crash left linked to a published
+/// file would otherwise write through to it, and two writers would share it.
+/// Fails when the directory cannot be synced, as the new name may then not
+/// last.
 fn write_new_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let staging = new_file_staging(path);
-    let written = std::fs::OpenOptions::new()
+    let created = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&staging)
-        .and_then(|mut file| file.write_all(content).and_then(|()| file.sync_all()))
-        .and_then(|()| std::fs::hard_link(&staging, path));
-    let _ = std::fs::remove_file(&staging);
+        .open(&staging);
+    let written = created
+        .and_then(|mut file| {
+            let written = file.write_all(content).and_then(|()| file.sync_all());
+            if written.is_err() {
+                let _ = std::fs::remove_file(&staging);
+            }
+            written
+        })
+        .and_then(|()| {
+            let linked = std::fs::hard_link(&staging, path);
+            let _ = std::fs::remove_file(&staging);
+            linked
+        });
     written?;
     // The new name lasts once the directory is synced too.
     if let Some(dir) = path.parent() {
-        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+        std::fs::File::open(dir).and_then(|dir| dir.sync_all())?;
     }
     Ok(())
 }
@@ -1329,7 +1375,8 @@ impl CloudHypervisorLifecycle {
             instance_id,
         );
         let _ = tokio::fs::remove_file(self.ambiguity_path(instance_id)).await;
-        let _ = tokio::fs::remove_file(new_file_staging(&self.owner_path(instance_id))).await;
+        remove_new_file_leftovers(&self.ambiguity_path(instance_id)).await;
+        remove_new_file_leftovers(&self.owner_path(instance_id)).await;
         // Last, so every other file of the instance always has an owner.
         let _ = tokio::fs::remove_file(self.owner_path(instance_id)).await;
         Ok(())
@@ -2230,6 +2277,37 @@ mod tests {
         std::fs::write(dir.join(format!("{instance_id}.owner")), deployment_id).unwrap();
     }
 
+    /// A staging file an earlier crash left linked to a published owner is
+    /// never opened: a losing claim cannot write through it, and the owner
+    /// stays the winner's. The claim leaves no staging file of its own, and
+    /// the instance's cleanup removes the leftover.
+    #[tokio::test]
+    async fn a_losing_claim_never_writes_through_a_leftover_staging_file() {
+        let (lc, dir) = lifecycle_with_socket_dir();
+        let id = "ch-abcdef12-link";
+        own(&dir, id, "abcdef12-aaaa");
+        let owner = lc.owner_path(id);
+        let leftover = dir.join(format!("{id}.owner.tmp"));
+        std::fs::hard_link(&owner, &leftover).unwrap();
+
+        let err = lc.claim(id, "abcdef12-bbbb").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "abcdef12-aaaa");
+        let staged = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(STAGING_SUFFIX))
+                .count()
+        };
+        assert_eq!(staged(&dir), 1, "only the leftover is left");
+
+        std::fs::write(new_file_staging(&owner), "").unwrap();
+        lc.cleanup_instance_artifacts(id).await.unwrap();
+        assert_eq!(staged(&dir), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Instances are read from their disk image, or their socket alone, and a
     /// sibling deployment's files are not.
     #[tokio::test]
@@ -2429,15 +2507,16 @@ mod tests {
         // No pass yet: the database could not be read.
         assert!(lc.observe(&deployment).await.is_err());
 
-        // A pass whose claim fails: the owner cannot be staged.
-        std::fs::create_dir(dir.join("ch-abcdef12-old1.owner.tmp")).unwrap();
+        // A pass that does not complete: the owner cannot be read.
+        std::fs::create_dir(dir.join("ch-abcdef12-old1.owner")).unwrap();
         assert!(
             !lc.adopt_ownerless_instances(std::slice::from_ref(&deployment.id))
                 .await
         );
+        // Readable again, but still ownerless while no pass completed.
+        std::fs::remove_dir(dir.join("ch-abcdef12-old1.owner")).unwrap();
         assert!(lc.observe(&deployment).await.is_err());
 
-        std::fs::remove_dir(dir.join("ch-abcdef12-old1.owner.tmp")).unwrap();
         assert!(
             lc.adopt_ownerless_instances(std::slice::from_ref(&deployment.id))
                 .await
