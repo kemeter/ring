@@ -15,6 +15,8 @@ Security fixes are made on `main` and shipped in the next release. Only the late
 
 Report them privately through GitHub: open the repository's [Security tab](https://github.com/kemeter/ring/security) and click **Report a vulnerability**.
 
+If you cannot use GitHub, email [security+ring@kemeter.io](mailto:security+ring@kemeter.io).
+
 Include as much as you can:
 
 - the affected version or commit;
