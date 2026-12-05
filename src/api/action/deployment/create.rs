@@ -1658,7 +1658,22 @@ pub(crate) async fn create(
         &configuration.server.admission.allowed_image_paths,
     );
     let mut violations = ViolationList::new();
-    validate_image_content(&deployment, &admitted, &mut violations);
+    let scoped = security_level::restrict_managed_disk(
+        admitted.clone(),
+        &deployment,
+        configuration.server.disks.root.as_deref(),
+    );
+    if !matches!(admitted, security_level::AdmittedImage::Refused)
+        && matches!(scoped, security_level::AdmittedImage::Refused)
+    {
+        violations.push(Violation::new(
+            "image",
+            "Managed VM disks belong to their storage namespace.",
+            "deployment.image.disk_namespace_forbidden",
+        ));
+    } else {
+        validate_image_content(&deployment, &scoped, &mut violations);
+    }
     if violations.is_empty() {
         persistent_disk_conflicts(&pool, &deployment, &mut violations).await;
     }

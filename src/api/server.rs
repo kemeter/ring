@@ -126,6 +126,16 @@ pub(crate) fn router(state: AppState) -> Router {
         // Exec is long-lived like logs, so it belongs here rather than under
         // the 10s timeout that wraps the ordinary API routes.
         .route("/deployments/{id}/exec", get(deployment_exec))
+        // Copying a base image can take longer than the ordinary API timeout.
+        .route(
+            "/disks/{namespace}",
+            get(crate::api::action::disk::list).post(crate::api::action::disk::create),
+        )
+        .route(
+            "/disks/{namespace}/{name}",
+            axum::routing::patch(crate::api::action::disk::resize)
+                .delete(crate::api::action::disk::delete),
+        )
         .route_layer(from_fn_with_state(state.clone(), auth_middleware));
 
     // All other routes: protected + 10s timeout.
@@ -224,6 +234,7 @@ pub(crate) fn router(state: AppState) -> Router {
                 Method::GET,
                 Method::POST,
                 Method::PUT,
+                Method::PATCH,
                 Method::DELETE,
                 Method::OPTIONS,
             ])

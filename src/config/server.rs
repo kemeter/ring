@@ -33,6 +33,16 @@ pub(crate) struct ServerConfig {
     pub(crate) restart: RestartConfig,
     #[serde(default)]
     pub(crate) admission: AdmissionConfig,
+    #[serde(default)]
+    pub(crate) disks: DisksConfig,
+}
+
+/// Host-owned directories used by the VM disk API.
+#[derive(Deserialize, Debug, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DisksConfig {
+    pub(crate) root: Option<std::path::PathBuf>,
+    pub(crate) base_images: Option<std::path::PathBuf>,
 }
 
 /// Loopback: reachable from this host only.

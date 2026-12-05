@@ -169,6 +169,42 @@ fn runs_on_the_host_kernel(runtime: &str) -> bool {
     matches!(runtime, "docker" | "podman" | "containerd")
 }
 
+/// Keep managed VM disks private to their configured namespace. The exact
+/// canonical path is checked again by the runtime when it opens the image.
+pub(crate) fn restrict_managed_disk(
+    admitted: AdmittedImage,
+    deployment: &Deployment,
+    root: Option<&Path>,
+) -> AdmittedImage {
+    if runs_on_the_host_kernel(&deployment.runtime) {
+        return admitted;
+    }
+    let Some(root) = root.and_then(|root| std::fs::canonicalize(root).ok()) else {
+        return admitted;
+    };
+    let image = Path::new(&deployment.image);
+    let canonical = std::fs::canonicalize(image);
+    let path = canonical.as_deref().unwrap_or(image);
+    let Ok(relative) = path.strip_prefix(root) else {
+        return admitted;
+    };
+    let mut parts = relative.components();
+    let belongs_to_namespace = parts
+        .next()
+        .is_some_and(|part| part.as_os_str() == deployment.namespace.as_str())
+        && parts.next().is_some()
+        && parts.next().is_none()
+        && path.extension().is_some_and(|extension| extension == "raw")
+        && path
+            .file_stem()
+            .is_some_and(|stem| !stem.as_encoded_bytes().starts_with(b"."));
+    if belongs_to_namespace && !matches!(admitted, AdmittedImage::Refused) {
+        AdmittedImage::At(path.to_path_buf())
+    } else {
+        AdmittedImage::Refused
+    }
+}
+
 /// Everything in `deployment` that `level` does not allow, empty when it is
 /// admitted. A bind volume whose source lies under one of `allowed_host_paths`
 /// is allowed at every level, and so is a VM whose image lies under one of

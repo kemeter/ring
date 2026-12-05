@@ -1,5 +1,6 @@
 pub(crate) mod config;
 pub(crate) mod deployment;
+pub(crate) mod disk;
 pub(crate) mod healthz;
 pub(crate) mod login;
 pub(crate) mod logout;

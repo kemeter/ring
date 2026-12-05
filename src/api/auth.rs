@@ -137,6 +137,8 @@ fn scope_for_route(method: &Method, matched_path: &str) -> Option<&'static str> 
         "/namespaces/{id}" if *method == Method::PATCH => Some("admin"),
         "/namespaces/{id}" => Some("namespaces:write"),
         "/namespaces/{id}/audit" => Some("namespaces:read"),
+        "/disks/{namespace}" if is_read => Some("disks:read"),
+        "/disks/{namespace}" | "/disks/{namespace}/{name}" => Some("disks:write"),
         // Volumes. These were previously unmapped, which deny-by-default turned
         // into admin-only — so an `operator` could not manage the volumes of the
         // workloads it is meant to administer.
