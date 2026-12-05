@@ -101,6 +101,12 @@ What deployments may ask of the host. See [Namespace security levels](/documenta
 | `allowed_host_paths` | list of strings | no | `[]` | Host directories that a `bind` volume may mount, with everything below them, at every level. Each must be absolute, without `.` or `..`, and not `/`, or the server stops at startup |
 | `allowed_image_paths` | list of paths | `[]` | Host directories a VM's `image` may come from below the `privileged` level (real path, links resolved). Separate from `allowed_host_paths`, so an image directory is never bindable |
 
+### `[server.disks]`
+
+Set `root` to an absolute directory dedicated to Ring's managed VM disks. Create a subdirectory named for each namespace allowed to use the disk API. Only the Ring service account and host administrators should have write access. Keep the directory separate from runtime socket directories and from host bind mounts. Add it to `[server.admission] allowed_image_paths` so non-privileged namespaces can boot from managed disks.
+
+Set `base_images` to a separate absolute directory to allow creating a disk from an existing raw image. Keep the base images read-only for Ring and outside the managed disk root. Leave `root` unset to disable the disk API.
+
 ### `[server.dashboard]`
 
 | Field | Type | Required | Default | Purpose |

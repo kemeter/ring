@@ -21,6 +21,19 @@ use crate::hypervisor::error::RuntimeError;
 use crate::hypervisor::image::VmImage;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+/// Serialize persistent attachments with host disk mutations.
+pub(crate) fn lock() -> std::io::Result<MutexGuard<'static, ()>> {
+    static MUTATIONS: Mutex<()> = Mutex::new(());
+    MUTATIONS
+        .lock()
+        .map_err(|_| std::io::Error::other("persistent disk lock poisoned"))
+}
+
+pub(crate) fn in_use(dir: &Path, id: DiskId, extension: &str) -> Result<bool, RuntimeError> {
+    Ok(holder(dir, id, extension, Path::new(""))?.is_some())
+}
 
 /// What a disk is, whatever path reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +107,14 @@ pub(crate) fn attach(
     extension: &str,
 ) -> Result<(), RuntimeError> {
     let dir = instance_disk.parent().unwrap_or(Path::new("."));
+    let _guard = lock().map_err(RuntimeError::Io)?;
     let (target, id) = (image.real_path(), image.disk_id());
+    if disk_id(target).map_err(RuntimeError::Io)? != id {
+        return Err(RuntimeError::VmStartFailed(format!(
+            "persistent disk '{}' changed before attachment",
+            target.display()
+        )));
+    }
     // Another instance's private copy lives there and goes with it.
     if let Ok(socket_dir) = std::fs::canonicalize(dir)
         && target.starts_with(&socket_dir)

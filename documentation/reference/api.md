@@ -707,6 +707,19 @@ Returns the same shape as a list entry. Values are never returned.
 }
 ```
 
+## VM disks
+
+Configure [VM disk storage](/documentation/reference/config-toml#serverdisks) before using these endpoints. A PAT needs `disks:read` for listing and `disks:write` for changes, in addition to access to the namespace in the URL.
+
+| Request | Body | Result |
+|---|---|---|
+| `GET /disks/{namespace}` | | List disks by name with their host path, size in bytes and IDs of deployments referencing them in the namespace |
+| `POST /disks/{namespace}` | `{"name":"guest","size_bytes":8589934592}` | Create an empty sparse raw disk and return it with status 201 |
+| `PATCH /disks/{namespace}/{name}` | `{"size_bytes":17179869184}` | Grow a detached raw disk and return its updated size |
+| `DELETE /disks/{namespace}/{name}` | | Delete a detached, unreferenced disk and return status 204 |
+
+Pass `"base_image":"ubuntu"` on creation to copy `ubuntu.raw` from the configured base image directory. The requested size must be at least as large as the image. Use the returned `path` as the deployment's `image` and set `config.persistent_disk` to `true`. Only a deployment in the disk's namespace can use a managed disk. Ring returns 409 for conflicting changes such as shrinking a disk, growing an attached disk or deleting one still referenced by a deployment.
+
 ## Volumes
 
 Volumes are first-class, per-namespace storage entities. A deployment that mounts a named volume auto-registers it, so every volume is traceable to the namespace and deployment that own it. Volumes are provisioned with Ring labels (`ring.managed`, `ring.namespace`, `ring.deployment`) on the underlying driver.

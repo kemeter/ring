@@ -2018,10 +2018,14 @@ pub(crate) async fn schedule(
                     .get(&resolved.namespace)
                     .copied()
                     .unwrap_or(config.server.admission.default_level);
-                resolved.admitted_image = crate::models::security_level::AdmittedImage::decide(
+                use crate::models::security_level::{AdmittedImage, restrict_managed_disk};
+                let admitted = AdmittedImage::decide(
+                    &resolved, level, &config.server.admission.allowed_image_paths,
+                );
+                resolved.admitted_image = restrict_managed_disk(
+                    admitted,
                     &resolved,
-                    level,
-                    &config.server.admission.allowed_image_paths,
+                    config.server.disks.root.as_deref(),
                 );
             }
 
