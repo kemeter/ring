@@ -183,7 +183,8 @@ fn build_cli() -> Command {
         .subcommand(commands::init::command_config())
         .subcommand(
             Command::new("server")
-                .args_conflicts_with_subcommands(true)
+                .subcommand_required(true)
+                .arg_required_else_help(true)
                 .flatten_help(true)
                 .subcommand(commands::server::command_config()),
         )
@@ -301,7 +302,7 @@ async fn main() {
     // exists (see `server::execute`).
     let is_server_start = matches!(
         subcommand_name,
-        Some(("server", sub)) if sub.subcommand().map(|(n, _)| n).unwrap_or("start") == "start"
+        Some(("server", sub)) if matches!(sub.subcommand(), Some(("start", _)))
     );
     let mut telemetry_guard = init_tracing(is_server_start.then_some(&config.server.telemetry));
 
@@ -322,8 +323,7 @@ async fn main() {
             commands::init::init(sub_matches);
         }
         Some(("server", sub_matches)) => {
-            let server_command = sub_matches.subcommand().unwrap_or(("start", sub_matches));
-            if let ("start", sub_matches) = server_command {
+            if let Some(("start", sub_matches)) = sub_matches.subcommand() {
                 commands::server::execute(sub_matches, config, telemetry_guard.as_mut()).await
             }
         }
@@ -503,5 +503,31 @@ async fn main() {
 
             subprocess.wait().expect("failed to wait for process");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `ring server` used to fall back to `start` with the matches of
+    /// `server`, which panicked on `--dashboard`. It now asks for a subcommand.
+    #[test]
+    fn server_without_subcommand_shows_help() {
+        let err = crate::build_cli()
+            .try_get_matches_from(["ring", "server"])
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
+
+    #[test]
+    fn server_start_accepts_dashboard() {
+        let matches = crate::build_cli()
+            .try_get_matches_from(["ring", "server", "start", "--dashboard"])
+            .unwrap();
+        let (_, server) = matches.subcommand().unwrap();
+        let (_, start) = server.subcommand().unwrap();
+        assert!(start.get_flag("dashboard"));
     }
 }
