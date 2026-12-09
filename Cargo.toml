@@ -109,6 +109,8 @@ tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 serde_path_to_error = "0.1"
 serde_ignored = "0.1"
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-axum = "0.3"
 
 [dev-dependencies]
 axum-test = { version = "21.1.0", features = ["ws"] }

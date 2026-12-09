@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct ConfigInput {
     #[validate(
         length(
@@ -66,6 +66,23 @@ pub(crate) struct ConfigInput {
     labels: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/configs",
+    operation_id = "createConfig",
+    tag = "configs",
+    request_body = crate::api::action::config::create::ConfigInput,
+    responses(
+        (status = 201, description = "The config", body = crate::api::dto::config::ConfigOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 409, description = "A config of that name exists in the namespace"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

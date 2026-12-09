@@ -7,6 +7,21 @@ use crate::api::dto::stats::*;
 use crate::api::server::{Db, RuntimeMap};
 use crate::models::deployments;
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}/metrics",
+    operation_id = "getDeploymentMetrics",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+    ),
+    responses(
+        (status = 200, description = "Resource usage of the running instances", body = crate::api::dto::stats::DeploymentStatsOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn metrics(
     Path(id): Path<String>,
     auth: Auth,

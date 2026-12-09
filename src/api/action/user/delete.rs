@@ -8,6 +8,21 @@ use crate::models::users;
 
 // Scope (`users:write`) is enforced centrally by the auth middleware; the
 // admin/self-deletion rules below are an additional, finer-grained check.
+#[utoipa::path(
+    delete,
+    path = "/users/{id}",
+    operation_id = "deleteUser",
+    tag = "users",
+    params(
+        ("id" = String, Path, description = "User id"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn delete(Path(id): Path<String>, auth: Auth, State(pool): State<Db>) -> Response {
     // Self-deletion is never allowed (an operator locking themselves out).
     // Deleting *another* account is an admin-only action; without this any

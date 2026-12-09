@@ -66,6 +66,25 @@ fn parse_since(since: &str) -> Option<i32> {
     None
 }
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}/logs",
+    operation_id = "getDeploymentLogs",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+        ("tail" = Option<u64>, Query, description = "Last lines per instance"),
+        ("since" = Option<String>, Query, description = "A duration such as `10m`"),
+        ("container" = Option<String>, Query, description = "One instance only"),
+        ("follow" = Option<bool>, Query, description = "Stream new lines as server-sent events"),
+    ),
+    responses(
+        (status = 200, description = "The log lines, or a `text/event-stream` with `follow=true`", body = Vec<crate::hypervisor::lifecycle_trait::Log>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn logs(
     Path(id): Path<String>,
     Query(params): Query<LogsQuery>,

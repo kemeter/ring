@@ -3,16 +3,11 @@ pub(crate) mod delete;
 pub(crate) mod events;
 pub(crate) mod list;
 
-pub(crate) use create::create;
-pub(crate) use delete::delete;
-pub(crate) use events::events;
-pub(crate) use list::list;
-
 use crate::models::webhook::Webhook;
 use serde::Serialize;
 
 /// Secret-free projection of a webhook for list responses.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub(crate) struct WebhookView {
     pub(crate) id: String,
     pub(crate) url: String,

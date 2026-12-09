@@ -17,6 +17,23 @@ use validator::Validate;
 // boxing it here would only move the allocation, as `require_scope` and the
 // token handlers already concluded.
 #[allow(clippy::result_large_err)]
+#[utoipa::path(
+    post,
+    path = "/users",
+    operation_id = "createUser",
+    tag = "users",
+    request_body = crate::api::action::user::create::UserInput,
+    responses(
+        (status = 201, description = "The user", body = crate::api::dto::user::UserOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 409, description = "The username is taken"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     ApiJson(input): ApiJson<UserInput>,
@@ -80,7 +97,7 @@ pub(crate) async fn create(
     Ok((StatusCode::CREATED, Json(output)))
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct UserInput {
     #[validate(
         length(

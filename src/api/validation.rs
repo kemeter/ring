@@ -33,11 +33,26 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use validator::{ValidationError, ValidationErrors, ValidationErrorsKind};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct Violation {
     pub(crate) property_path: String,
     pub(crate) message: String,
     pub(crate) code: String,
+}
+
+// The body `ViolationList` and `problem_response` build with their own private
+// types, described here for the OpenAPI document only.
+/// An RFC 7807 problem.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub(crate) struct Problem {
+    #[schema(rename = "type", example = "about:blank")]
+    type_: String,
+    title: String,
+    status: u16,
+    detail: String,
+    /// One entry per invalid field on a `422`, empty otherwise.
+    violations: Vec<Violation>,
 }
 
 impl Violation {

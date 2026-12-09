@@ -1,7 +1,7 @@
 use crate::models::config::Config;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct ConfigOutput {
     pub id: String,
     pub created_at: String,

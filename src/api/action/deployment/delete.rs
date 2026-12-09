@@ -6,6 +6,21 @@ use crate::api::server::Db;
 use crate::models::audit_log;
 use crate::models::deployments;
 
+#[utoipa::path(
+    delete,
+    path = "/deployments/{id}",
+    operation_id = "deleteDeployment",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+    ),
+    responses(
+        (status = 204, description = "The deployment is being deleted"),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn delete(
     Path(id): Path<String>,
     State(pool): State<Db>,

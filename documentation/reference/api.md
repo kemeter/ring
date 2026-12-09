@@ -10,9 +10,19 @@ http://localhost:3030
 
 The bind address and port are configurable per-context in `config.toml`.
 
+## OpenAPI
+
+The server describes this API as an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) document, built from the same declarations as its routes:
+
+```bash
+curl http://localhost:3030/openapi.json
+```
+
+It needs no token. Load it into Swagger UI, Postman or a client generator. The copy in the repository, [`openapi.json`](openapi.json), is that of the current source.
+
 ## Authentication
 
-All requests except `POST /login` and `GET /healthz` require a Bearer token.
+All requests except `POST /login`, `GET /healthz`, `GET /metrics` and `GET /openapi.json` require a Bearer token.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://localhost:3030/deployments

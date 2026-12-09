@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
-#[derive(Clone, Deserialize, Serialize, Debug)]
+#[derive(Clone, Deserialize, Serialize, Debug, utoipa::ToSchema)]
 pub(crate) struct Log {
     pub(crate) instance: String,
     pub(crate) message: String,

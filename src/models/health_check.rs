@@ -10,7 +10,7 @@ fn default_readiness() -> bool {
     false
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(tag = "type")]
 pub(crate) enum HealthCheck {
     #[serde(rename = "tcp")]
@@ -80,7 +80,7 @@ pub(crate) enum HealthCheck {
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum FailureAction {
     Restart,
@@ -88,7 +88,7 @@ pub(crate) enum FailureAction {
     Alert,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct HealthCheckResult {
     pub(crate) id: String,
     pub(crate) deployment_id: String,
@@ -108,7 +108,7 @@ pub(crate) struct HealthCheckResult {
     pub(crate) finished_at: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum HealthCheckStatus {
     Success,

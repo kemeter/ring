@@ -13,6 +13,17 @@ use crate::models::audit_log;
 use crate::models::namespace;
 use crate::models::security_level::SecurityLevel;
 
+// For the OpenAPI document only: the handler reads a map, to tell an absent
+// `security_level` from a `null` one.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub(crate) struct NamespaceUpdate {
+    /// `privileged`, `baseline` or `restricted`; `null` resets it to the
+    /// server's default.
+    #[schema(required = true)]
+    security_level: Option<crate::models::security_level::SecurityLevel>,
+}
+
 /// `PATCH /namespaces/{name}`: set the namespace's security level, or reset it
 /// to the server's default with `null`.
 ///
@@ -20,6 +31,26 @@ use crate::models::security_level::SecurityLevel;
 /// a namespace's deployments may reach the host, and with it every other
 /// namespace, so a token limited to some namespaces is refused as well: it
 /// could otherwise open the host to itself.
+#[utoipa::path(
+    patch,
+    path = "/namespaces/{id}",
+    operation_id = "updateNamespace",
+    tag = "namespaces",
+    params(
+        ("id" = String, Path, description = "Namespace name"),
+    ),
+    request_body = crate::api::action::namespace::update::NamespaceUpdate,
+    responses(
+        (status = 200, description = "The namespace", body = crate::api::dto::namespace::NamespaceOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn update(
     Path(name): Path<String>,
     State(pool): State<Db>,

@@ -7,8 +7,23 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
+#[utoipa::path(
+    post,
+    path = "/login",
+    operation_id = "login",
+    tag = "auth",
+    security(()),
+    request_body = crate::api::action::login::LoginInput,
+    responses(
+        (status = 200, description = "A new session token", body = crate::api::action::login::LoginOutput),
+        (status = 401, description = "Unknown user or wrong password", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn login(State(pool): State<Db>, ApiJson(input): ApiJson<LoginInput>) -> Response {
     debug!("Login attempt");
 
@@ -94,7 +109,7 @@ pub(crate) async fn login(State(pool): State<Db>, ApiJson(input): ApiJson<LoginI
                 }
             };
 
-            (StatusCode::OK, Json(json!({ "token": token }))).into_response()
+            (StatusCode::OK, Json(LoginOutput { token })).into_response()
         }
         Ok(None) => problem_response(
             StatusCode::UNAUTHORIZED,
@@ -109,10 +124,16 @@ pub(crate) async fn login(State(pool): State<Db>, ApiJson(input): ApiJson<LoginI
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct LoginInput {
     username: String,
     password: String,
+}
+
+/// A new session token, shown once.
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct LoginOutput {
+    token: String,
 }
 
 #[cfg(test)]

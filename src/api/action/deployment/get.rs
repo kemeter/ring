@@ -7,6 +7,21 @@ use crate::api::server::{Db, RuntimeMap};
 use crate::models::deployments;
 use axum::http::StatusCode;
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}",
+    operation_id = "getDeployment",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+    ),
+    responses(
+        (status = 200, description = "The deployment, with its instances", body = crate::api::dto::deployment::DeploymentOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     auth: Auth,

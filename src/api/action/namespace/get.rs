@@ -7,6 +7,21 @@ use crate::models::namespace;
 use axum::http::StatusCode;
 
 // Scope (`namespaces:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/namespaces/{id}",
+    operation_id = "getNamespace",
+    tag = "namespaces",
+    params(
+        ("id" = String, Path, description = "Namespace name"),
+    ),
+    responses(
+        (status = 200, description = "The namespace", body = crate::api::dto::namespace::NamespaceOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     State(pool): State<Db>,

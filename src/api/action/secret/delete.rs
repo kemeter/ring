@@ -16,6 +16,23 @@ pub(crate) struct DeleteQuery {
     force: bool,
 }
 
+#[utoipa::path(
+    delete,
+    path = "/secrets/{id}",
+    operation_id = "deleteSecret",
+    tag = "secrets",
+    params(
+        ("id" = String, Path, description = "Secret id"),
+        ("force" = Option<bool>, Query),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "Deployments reference the secret; `force=true` deletes it anyway"),
+    ),
+)]
 pub(crate) async fn delete(
     Path(id): Path<String>,
     Query(query): Query<DeleteQuery>,

@@ -8,6 +8,17 @@ use crate::api::server::Db;
 use crate::models::users as users_model;
 
 // Scope (`users:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/users",
+    operation_id = "listUsers",
+    tag = "users",
+    responses(
+        (status = 200, description = "The users", body = Vec<crate::api::dto::user::UserOutput>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+    ),
+)]
 pub(crate) async fn list(State(pool): State<Db>) -> Response {
     let mut users: Vec<UserOutput> = Vec::new();
 

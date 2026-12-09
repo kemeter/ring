@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub(crate) struct TokenUpdateInput {
     scopes: Vec<String>,
 }
@@ -24,6 +24,27 @@ pub(crate) struct TokenUpdateInput {
 /// for no reason, and a window where the old value is revoked but the new one
 /// not yet deployed. Updating keeps the value and replaces the scopes, which go
 /// through the same validation as at creation.
+#[utoipa::path(
+    patch,
+    path = "/tokens/{id}",
+    operation_id = "updateToken",
+    tag = "tokens",
+    params(
+        ("id" = String, Path, description = "Token id"),
+    ),
+    request_body = crate::api::action::token::update::TokenUpdateInput,
+    responses(
+        (status = 200, description = "The token", body = crate::api::action::token::TokenView),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "The token is revoked"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn update(
     Path(id): Path<String>,
     State(pool): State<Db>,

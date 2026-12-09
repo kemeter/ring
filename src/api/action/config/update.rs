@@ -17,7 +17,7 @@ use crate::api::validation::{ViolationList, problem_response};
 use crate::models::audit_log;
 use crate::models::config as ConfigModel;
 
-#[derive(Deserialize, Debug, Validate)]
+#[derive(Deserialize, Debug, Validate, utoipa::ToSchema)]
 pub(crate) struct UpdateConfigRequest {
     #[validate(
         length(
@@ -61,6 +61,27 @@ pub(crate) struct UpdateConfigParams {
     skip_deployments: Option<String>,
 }
 
+#[utoipa::path(
+    put,
+    path = "/configs/{id}",
+    operation_id = "updateConfig",
+    tag = "configs",
+    params(
+        ("id" = String, Path, description = "Config id"),
+        ("skip_deployments" = Option<String>, Query, description = "Comma-separated deployments whose `on_change` is skipped, because the caller redeploys them"),
+    ),
+    request_body = crate::api::action::config::update::UpdateConfigRequest,
+    responses(
+        (status = 200, description = "The config", body = crate::api::dto::config::ConfigOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn update(
     Path(id): Path<String>,
     Query(params): Query<UpdateConfigParams>,

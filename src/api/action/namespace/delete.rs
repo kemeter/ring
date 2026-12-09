@@ -17,6 +17,22 @@ use crate::models::namespace;
 // The path param is `{id}` to share the route shape with `namespace_get`,
 // but namespaces are addressed by name throughout the API, so we treat it
 // as a name (find_by_name / delete_by_name).
+#[utoipa::path(
+    delete,
+    path = "/namespaces/{id}",
+    operation_id = "deleteNamespace",
+    tag = "namespaces",
+    params(
+        ("id" = String, Path, description = "Namespace name"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "The namespace still holds resources"),
+    ),
+)]
 pub(crate) async fn delete(
     Path(name): Path<String>,
     State(pool): State<Db>,

@@ -5,7 +5,7 @@ use axum::response::IntoResponse;
 use http::StatusCode;
 use std::collections::BTreeMap;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
 struct Healthz {
     /// `UP`, or `DEGRADED` while a runtime that was unreachable at startup
     /// still waits for its daemon.
@@ -16,6 +16,17 @@ struct Healthz {
 
 /// Still `200`: the server is up and reconciling what it can. A `503` would
 /// have a supervisor restart Ring, which brings no daemon back.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    operation_id = "getHealth",
+    tag = "server",
+    security(()),
+    responses(
+        (status = 200, description = "Every enabled runtime is reachable", body = crate::api::action::healthz::Healthz),
+        (status = 503, description = "A runtime is unreachable", body = crate::api::action::healthz::Healthz),
+    ),
+)]
 pub(crate) async fn healthz(State(runtimes): State<RuntimeMap>) -> impl IntoResponse {
     let runtimes: BTreeMap<String, &'static str> = runtimes
         .iter()

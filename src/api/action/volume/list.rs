@@ -37,7 +37,8 @@ where
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = VolumeListItem)]
 struct VolumeOutput {
     id: String,
     created_at: String,
@@ -50,6 +51,20 @@ struct VolumeOutput {
     labels: HashMap<String, String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/volumes",
+    operation_id = "listVolumes",
+    tag = "volumes",
+    params(
+        ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
+    ),
+    responses(
+        (status = 200, description = "The volumes", body = Vec<crate::api::action::volume::list::VolumeOutput>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+    ),
+)]
 pub(crate) async fn list(
     query_parameters: QueryParameters,
     State(pool): State<Db>,

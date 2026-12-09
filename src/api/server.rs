@@ -3,7 +3,7 @@ use axum::{
     error_handling::HandleErrorLayer,
     http::{HeaderValue, Method, StatusCode, header},
     middleware::from_fn_with_state,
-    routing::{delete, get, post, put},
+    routing::get,
 };
 use axum_macros::FromRef;
 use sqlx::SqlitePool;
@@ -11,66 +11,12 @@ use std::time::Duration;
 
 use tower::{BoxError, ServiceBuilder};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use utoipa::OpenApi;
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::api::action::login::login;
-use crate::api::action::logout::logout;
-use crate::api::action::stream_ticket::stream_ticket;
+use crate::api::action;
 use crate::config::config::Config;
-
-use crate::api::action::deployment::create as deployment_create;
-use crate::api::action::deployment::delete as deployment_delete;
-use crate::api::action::deployment::exec as deployment_exec;
-use crate::api::action::deployment::get as deployment_get;
-use crate::api::action::deployment::get_deployment_events;
-use crate::api::action::deployment::get_deployment_metrics;
-use crate::api::action::deployment::get_health_checks;
-use crate::api::action::deployment::list as deployment_list;
-use crate::api::action::deployment::logs as deployment_logs;
-
-use crate::api::action::config::create as config_create;
-use crate::api::action::config::delete as config_delete;
-use crate::api::action::config::get as config_get;
-use crate::api::action::config::list as config_list;
-use crate::api::action::config::update as config_update;
-use crate::api::action::node::get as node_get;
-
-use crate::api::action::namespace::audit as namespace_audit;
-use crate::api::action::namespace::create as namespace_create;
-use crate::api::action::namespace::delete as namespace_delete;
-use crate::api::action::namespace::get as namespace_get;
-use crate::api::action::namespace::list as namespace_list;
-use crate::api::action::namespace::update as namespace_update;
-
-use crate::api::action::user::create::create as user_create;
-use crate::api::action::user::delete::delete as user_delete;
-use crate::api::action::user::list::list as user_list;
-use crate::api::action::user::me::me as user_current;
-use crate::api::action::user::update::update as user_update;
-
-use crate::api::action::secret::create as secret_create;
-use crate::api::action::secret::delete as secret_delete;
-use crate::api::action::secret::get as secret_get;
-use crate::api::action::secret::list as secret_list;
-
-use crate::api::action::token::create as token_create;
-use crate::api::action::token::get as token_get;
-use crate::api::action::token::list as token_list;
-use crate::api::action::token::revoke as token_revoke;
-use crate::api::action::token::rotate as token_rotate;
-use crate::api::action::token::update as token_update;
-
-use crate::api::action::volume::create as volume_create;
-use crate::api::action::volume::delete as volume_delete;
-use crate::api::action::volume::get as volume_get;
-use crate::api::action::volume::list as volume_list;
-
-use crate::api::action::webhook::create as webhook_create;
-use crate::api::action::webhook::delete as webhook_delete;
-use crate::api::action::webhook::events as webhook_events;
-use crate::api::action::webhook::list as webhook_list;
-
-use crate::api::action::healthz::healthz;
-use crate::api::action::metrics::metrics;
 
 use crate::api::auth::auth_middleware;
 
@@ -109,78 +55,143 @@ pub(crate) struct AppState {
     pub(crate) http_metrics: HttpMetricsState,
 }
 
+/// What the handlers' `#[utoipa::path]` do not say: the document's header
+/// and how a client authenticates. The paths come from `routes!` in
+/// [`router`].
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Ring",
+        description = "Ring's HTTP API. Every error that is not listed with a body may answer one of its own, or none.",
+        license(name = "MIT")
+    ),
+    modifiers(&BearerAuth),
+    security(("bearer" = []))
+)]
+struct ApiDoc;
+
+/// A login session token or a personal access token, as `Authorization: Bearer <token>`.
+struct BearerAuth;
+
+impl utoipa::Modify for BearerAuth {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        // utoipa fills it from the crate's `authors`: not a support contact.
+        openapi.info.contact = None;
+        openapi
+            .components
+            .get_or_insert_with(Default::default)
+            .add_security_scheme(
+                "bearer",
+                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
+            );
+    }
+}
+
 pub(crate) fn router(state: AppState) -> Router {
+    // Every route is declared through `routes!`, which reads the path and the
+    // method from the handler's `#[utoipa::path]`: the router and the OpenAPI
+    // document come from the same declaration, and a handler without one does
+    // not compile.
+    //
     // Public routes: no auth layer, by construction. Keeping these in their
     // own router (instead of relying on merge() + route_layer scoping, which
     // axum does not document) makes the public surface unambiguous.
-    let public_routes = Router::new()
-        .route("/login", post(login))
-        .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics));
+    let public_routes = OpenApiRouter::new()
+        .routes(routes!(action::login::login))
+        .routes(routes!(action::healthz::healthz))
+        .routes(routes!(action::metrics::metrics));
 
     // SSE: protected, but NO timeout layer — a tower Timeout would kill the
     // long-lived stream. The auth middleware only wraps the request→response
     // head, so it doesn't interfere with the streaming body.
-    let streaming_routes = Router::new()
-        .route("/deployments/{id}/logs", get(deployment_logs))
+    let streaming_routes = OpenApiRouter::new()
+        .routes(routes!(action::deployment::logs::logs))
         // Exec is long-lived like logs, so it belongs here rather than under
         // the 10s timeout that wraps the ordinary API routes.
-        .route("/deployments/{id}/exec", get(deployment_exec))
+        .routes(routes!(action::deployment::exec::exec))
         // Copying a base image can take longer than the ordinary API timeout.
-        .route(
-            "/disks/{namespace}",
-            get(crate::api::action::disk::list).post(crate::api::action::disk::create),
-        )
-        .route(
-            "/disks/{namespace}/{name}",
-            axum::routing::patch(crate::api::action::disk::resize)
-                .delete(crate::api::action::disk::delete),
-        )
+        .routes(routes!(action::disk::list, action::disk::create))
+        .routes(routes!(action::disk::resize, action::disk::delete))
         .route_layer(from_fn_with_state(state.clone(), auth_middleware));
 
     // All other routes: protected + 10s timeout.
-    let api_routes = Router::new()
-        .route("/logout", post(logout))
-        .route("/auth/stream-ticket", post(stream_ticket))
-        .route("/deployments", get(deployment_list).post(deployment_create))
-        .route(
-            "/deployments/{id}",
-            get(deployment_get).delete(deployment_delete),
-        )
-        .route("/deployments/{id}/events", get(get_deployment_events))
-        .route("/deployments/{id}/health-checks", get(get_health_checks))
-        .route("/deployments/{id}/metrics", get(get_deployment_metrics))
-        .route("/node/get", get(node_get))
-        .route("/namespaces", get(namespace_list).post(namespace_create))
-        .route(
-            "/namespaces/{id}",
-            get(namespace_get)
-                .patch(namespace_update)
-                .delete(namespace_delete),
-        )
-        .route("/namespaces/{id}/audit", get(namespace_audit))
-        .route("/configs", get(config_list).post(config_create))
-        .route(
-            "/configs/{id}",
-            get(config_get).put(config_update).delete(config_delete),
-        )
-        .route("/secrets", get(secret_list).post(secret_create))
-        .route("/secrets/{id}", get(secret_get).delete(secret_delete))
-        .route("/tokens", get(token_list).post(token_create))
-        .route(
-            "/tokens/{id}",
-            get(token_get).patch(token_update).delete(token_revoke),
-        )
-        .route("/tokens/{id}/rotate", post(token_rotate))
-        .route("/volumes", get(volume_list).post(volume_create))
-        .route("/volumes/{id}", get(volume_get).delete(volume_delete))
-        .route("/webhooks", get(webhook_list).post(webhook_create))
-        .route("/webhooks/{id}", delete(webhook_delete))
-        .route("/webhooks/{id}/events", get(webhook_events))
-        .route("/users", get(user_list).post(user_create))
-        .route("/users/{id}", put(user_update))
-        .route("/users/{id}", delete(user_delete))
-        .route("/users/me", get(user_current))
+    let api_routes = OpenApiRouter::new()
+        .routes(routes!(action::logout::logout))
+        .routes(routes!(action::stream_ticket::stream_ticket))
+        .routes(routes!(
+            action::deployment::list::list,
+            action::deployment::create::create
+        ))
+        .routes(routes!(
+            action::deployment::get::get,
+            action::deployment::delete::delete
+        ))
+        .routes(routes!(action::deployment::events::get_deployment_events))
+        .routes(routes!(
+            action::deployment::health_checks::get_health_checks
+        ))
+        .routes(routes!(action::deployment::metrics::metrics))
+        .routes(routes!(action::node::get::get))
+        .routes(routes!(
+            action::namespace::list::list,
+            action::namespace::create::create
+        ))
+        .routes(routes!(
+            action::namespace::get::get,
+            action::namespace::update::update,
+            action::namespace::delete::delete
+        ))
+        .routes(routes!(action::namespace::audit::audit))
+        .routes(routes!(
+            action::config::list::list,
+            action::config::create::create
+        ))
+        .routes(routes!(
+            action::config::get::get,
+            action::config::update::update,
+            action::config::delete::delete
+        ))
+        .routes(routes!(
+            action::secret::list::list,
+            action::secret::create::create
+        ))
+        .routes(routes!(
+            action::secret::get::get,
+            action::secret::delete::delete
+        ))
+        .routes(routes!(
+            action::token::list::list,
+            action::token::create::create
+        ))
+        .routes(routes!(
+            action::token::get::get,
+            action::token::update::update,
+            action::token::revoke::revoke
+        ))
+        .routes(routes!(action::token::rotate::rotate))
+        .routes(routes!(
+            action::volume::list::list,
+            action::volume::create::create
+        ))
+        .routes(routes!(
+            action::volume::get::get,
+            action::volume::delete::delete
+        ))
+        .routes(routes!(
+            action::webhook::list::list,
+            action::webhook::create::create
+        ))
+        .routes(routes!(action::webhook::delete::delete))
+        .routes(routes!(action::webhook::events::events))
+        .routes(routes!(
+            action::user::list::list,
+            action::user::create::create
+        ))
+        .routes(routes!(
+            action::user::update::update,
+            action::user::delete::delete
+        ))
+        .routes(routes!(action::user::me::me))
         // Auth via route_layer: runs only when a route matches (so a 404
         // stays a 404, not a 401) and is scoped to this router's routes.
         .route_layer(from_fn_with_state(state.clone(), auth_middleware))
@@ -203,10 +214,26 @@ pub(crate) fn router(state: AppState) -> Router {
     let cors_origins = state.configuration.api.cors_origins.clone();
     let http_metrics = state.http_metrics.clone();
 
-    let mut app = Router::new()
+    let (routes, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(public_routes)
         .merge(streaming_routes)
         .merge(api_routes)
+        .split_for_parts();
+    // Serialized once: the document cannot change while the server runs.
+    let openapi_json = axum::body::Bytes::from(
+        openapi
+            .to_pretty_json()
+            .expect("the OpenAPI document serializes"),
+    );
+
+    let mut app = routes
+        // Public, like the API reference it is.
+        .route(
+            "/openapi.json",
+            get(
+                move || async move { ([(header::CONTENT_TYPE, "application/json")], openapi_json) },
+            ),
+        )
         // An unknown path gets the problem+json envelope every other error
         // uses. The fallback runs no auth layer, so it stays a 404, never a 401.
         .fallback(not_found)
@@ -552,5 +579,62 @@ pub(crate) mod tests {
 
         assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(response.header("content-type"), "application/problem+json");
+    }
+
+    const COMMITTED_OPENAPI: &str = "documentation/reference/openapi.json";
+
+    /// The document `GET /openapi.json` serves, without `info.version`, which
+    /// follows the crate's version and would fail every release.
+    async fn served_openapi() -> serde_json::Value {
+        let server = TestServer::new(new_test_app().await);
+        let response = server.get("/openapi.json").await;
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let mut document: serde_json::Value = response.json();
+        document["info"].as_object_mut().unwrap().remove("version");
+        document
+    }
+
+    #[tokio::test]
+    async fn the_openapi_document_matches_the_committed_one() {
+        let committed: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(COMMITTED_OPENAPI).expect("the committed document"),
+        )
+        .unwrap();
+
+        assert!(
+            served_openapi().await == committed,
+            "{COMMITTED_OPENAPI} is out of date: run `cargo test write_the_openapi_document -- --ignored` and commit it"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "writes the committed OpenAPI document"]
+    async fn write_the_openapi_document() {
+        let document = served_openapi().await;
+        let json = serde_json::to_string_pretty(&document).unwrap() + "\n";
+        std::fs::write(COMMITTED_OPENAPI, json).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_openapi_document_lists_every_route_with_auth_where_needed() {
+        let document = served_openapi().await;
+        let paths = document["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/deployments/{id}"));
+        assert_eq!(paths.len(), 33);
+        // Public routes opt out of the global bearer requirement.
+        assert_eq!(paths["/login"]["post"]["security"], serde_json::json!([{}]));
+        assert!(paths["/deployments"]["post"].get("security").is_none());
+        assert_eq!(document["security"], serde_json::json!([{ "bearer": [] }]));
+
+        // Client generators name their methods after these.
+        let mut ids: Vec<&str> = paths
+            .values()
+            .flat_map(|operations| operations.as_object().unwrap().values())
+            .map(|operation| operation["operationId"].as_str().unwrap())
+            .collect();
+        let count = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "operationId must be unique");
     }
 }

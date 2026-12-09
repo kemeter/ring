@@ -13,6 +13,15 @@ use axum::response::{IntoResponse, Response};
 ///
 /// Idempotent and non-revealing: an unknown or already-revoked token still
 /// returns 204, so logout never leaks whether a token exists or its state.
+#[utoipa::path(
+    post,
+    path = "/logout",
+    operation_id = "logout",
+    tag = "auth",
+    responses(
+        (status = 204, description = "The presented token is revoked"),
+    ),
+)]
 pub(crate) async fn logout(State(pool): State<Db>, headers: HeaderMap) -> Response {
     let Some(clear) = bearer_from_headers(&headers) else {
         // Behind auth middleware this shouldn't happen, but fail safe: nothing

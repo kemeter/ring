@@ -77,7 +77,7 @@ impl From<io::Error> for DiskError {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDisk {
     name: String,
@@ -85,15 +85,16 @@ pub(crate) struct CreateDisk {
     base_image: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResizeDisk {
     size_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct Disk {
     name: String,
+    #[schema(value_type = String)]
     path: PathBuf,
     size_bytes: u64,
     deployments: Vec<String>,
@@ -250,6 +251,20 @@ async fn deployments(state: &AppState) -> Result<Vec<Deployment>> {
         .map_err(DiskError::internal)
 }
 
+#[utoipa::path(
+    get,
+    path = "/disks/{namespace}",
+    operation_id = "listDisks",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+    ),
+    responses(
+        (status = 200, description = "The namespace's disks", body = Vec<crate::api::action::disk::Disk>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+    ),
+)]
 pub(crate) async fn list(
     Path(namespace): Path<String>,
     State(state): State<AppState>,
@@ -308,6 +323,26 @@ impl Drop for StagedDisk {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/disks/{namespace}",
+    operation_id = "createDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+    ),
+    request_body = crate::api::action::disk::CreateDisk,
+    responses(
+        (status = 201, description = "The disk", body = crate::api::action::disk::Disk),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 409, description = "A disk of that name exists"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn create(
     Path(namespace): Path<String>,
     State(state): State<AppState>,
@@ -376,6 +411,28 @@ pub(crate) async fn create(
     ))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/disks/{namespace}/{name}",
+    operation_id = "resizeDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+        ("name" = String, Path, description = "Disk file name"),
+    ),
+    request_body = crate::api::action::disk::ResizeDisk,
+    responses(
+        (status = 200, description = "The disk", body = crate::api::action::disk::Disk),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "A running deployment uses the disk"),
+        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn resize(
     Path((namespace, name)): Path<(String, String)>,
     State(state): State<AppState>,
@@ -408,6 +465,23 @@ pub(crate) async fn resize(
     )))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/disks/{namespace}/{name}",
+    operation_id = "deleteDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+        ("name" = String, Path, description = "Disk file name"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "A deployment uses the disk"),
+    ),
+)]
 pub(crate) async fn delete(
     Path((namespace, name)): Path<(String, String)>,
     State(state): State<AppState>,

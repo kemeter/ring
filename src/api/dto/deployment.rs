@@ -30,7 +30,7 @@ where
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct DeploymentOutput {
     pub(crate) id: String,
     pub(crate) created_at: String,
@@ -161,7 +161,7 @@ impl DeploymentOutput {
 
 /// Why a deployment is backing off or failed: a stable `reason` to branch on
 /// and a human-readable `message`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
 pub(crate) struct FailureOutput {
     pub(crate) reason: String,
     pub(crate) message: String,
@@ -170,14 +170,14 @@ pub(crate) struct FailureOutput {
 /// One running instance of a deployment. `address` is the routable guest IP
 /// (present for VM runtimes and Docker containers that joined a network);
 /// `None` when the instance has no reachable address (e.g. no published ports).
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct DeploymentInstance {
     pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) address: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct DeploymentVolume {
     #[serde(default)]
     pub(crate) r#type: String,

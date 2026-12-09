@@ -7,6 +7,17 @@ use crate::api::server::Db;
 use crate::models::namespace as NamespaceModel;
 
 // Scope (`namespaces:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/namespaces",
+    operation_id = "listNamespaces",
+    tag = "namespaces",
+    responses(
+        (status = 200, description = "The namespaces", body = Vec<crate::api::dto::namespace::NamespaceOutput>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+    ),
+)]
 pub(crate) async fn list(
     State(pool): State<Db>,
     State(configuration): State<std::sync::Arc<crate::config::config::Config>>,

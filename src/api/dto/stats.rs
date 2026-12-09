@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct InstanceStatsOutput {
     pub instance_id: String,
     pub instance_name: String,
@@ -12,14 +12,14 @@ pub(crate) struct InstanceStatsOutput {
     pub restart_count: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct MemoryStats {
     pub usage_bytes: u64,
     pub limit_bytes: u64,
     pub usage_percent: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct NetworkStats {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -27,19 +27,19 @@ pub(crate) struct NetworkStats {
     pub tx_packets: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct DiskIoStats {
     pub read_bytes: u64,
     pub write_bytes: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct PidStats {
     pub current: u64,
     pub limit: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, utoipa::ToSchema)]
 pub(crate) struct DeploymentStatsOutput {
     pub deployment_id: String,
     pub deployment_name: String,

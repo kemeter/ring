@@ -41,7 +41,8 @@ where
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = SecretListItem)]
 struct SecretOutput {
     id: String,
     created_at: String,
@@ -50,6 +51,20 @@ struct SecretOutput {
     name: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/secrets",
+    operation_id = "listSecrets",
+    tag = "secrets",
+    params(
+        ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
+    ),
+    responses(
+        (status = 200, description = "The secrets, without their values", body = Vec<crate::api::action::secret::list::SecretOutput>),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+    ),
+)]
 pub(crate) async fn list(
     query_parameters: QueryParameters,
     State(pool): State<Db>,

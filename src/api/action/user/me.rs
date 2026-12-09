@@ -2,6 +2,16 @@ use crate::api::dto::user::UserOutput;
 use crate::models::users::User;
 use axum::{Json, response::IntoResponse};
 
+#[utoipa::path(
+    get,
+    path = "/users/me",
+    operation_id = "getCurrentUser",
+    tag = "users",
+    responses(
+        (status = 200, description = "The caller", body = crate::api::dto::user::UserOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+    ),
+)]
 pub(crate) async fn me(user: User) -> impl IntoResponse {
     let output = UserOutput {
         id: user.id,

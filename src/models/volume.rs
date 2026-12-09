@@ -30,7 +30,7 @@ pub enum ResolvedMount {
 }
 
 /// What happens to the running instances when a config they mount changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum OnChange {
     /// Nothing: the new content is picked up by the next deployment.
@@ -52,7 +52,7 @@ impl OnChange {
 /// live, for applications that reload on a signal rather than by watching the
 /// file. Limited to the signals applications use for that purpose: a
 /// terminating signal here would turn a config edit into an outage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub enum ReloadSignal {
     #[serde(rename = "SIGHUP")]
     Hup,

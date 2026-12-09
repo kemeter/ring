@@ -8,7 +8,7 @@ use crate::api::auth::{Auth, require_namespace};
 use crate::api::server::Db;
 use crate::models::secret as SecretModel;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct SecretOutput {
     id: String,
     created_at: String,
@@ -17,6 +17,21 @@ struct SecretOutput {
     name: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/secrets/{id}",
+    operation_id = "getSecret",
+    tag = "secrets",
+    params(
+        ("id" = String, Path, description = "Secret id"),
+    ),
+    responses(
+        (status = 200, description = "The secret, without its value", body = crate::api::action::secret::get::SecretOutput),
+        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     State(pool): State<Db>,
