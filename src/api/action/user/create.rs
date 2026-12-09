@@ -2,6 +2,7 @@ use crate::api::action::user::validation::{
     PASSWORD_MAX, PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN, USERNAME_PATTERN,
 };
 use crate::api::dto::user::UserOutput;
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::ViolationList;
 use crate::models::users as users_model;
@@ -18,7 +19,7 @@ use validator::Validate;
 #[allow(clippy::result_large_err)]
 pub(crate) async fn create(
     State(pool): State<Db>,
-    Json(input): Json<UserInput>,
+    ApiJson(input): ApiJson<UserInput>,
 ) -> Result<(StatusCode, Json<UserOutput>), Response> {
     if let Err(errs) = input.validate() {
         let violations: ViolationList = errs.into();

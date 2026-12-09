@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::problem_response;
 use crate::models::token as token_model;
@@ -8,7 +9,7 @@ use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub(crate) async fn login(State(pool): State<Db>, Json(input): Json<LoginInput>) -> Response {
+pub(crate) async fn login(State(pool): State<Db>, ApiJson(input): ApiJson<LoginInput>) -> Response {
     debug!("Login attempt");
 
     let option = users_model::find_by_username(&pool, &input.username).await;

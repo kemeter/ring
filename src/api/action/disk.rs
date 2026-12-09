@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -311,7 +312,7 @@ pub(crate) async fn create(
     Path(namespace): Path<String>,
     State(state): State<AppState>,
     auth: Auth,
-    Json(input): Json<CreateDisk>,
+    ApiJson(input): ApiJson<CreateDisk>,
 ) -> Result<impl IntoResponse> {
     let config = &state.configuration.server;
     let dir = namespace_dir(config, &auth, &namespace)?;
@@ -379,7 +380,7 @@ pub(crate) async fn resize(
     Path((namespace, name)): Path<(String, String)>,
     State(state): State<AppState>,
     auth: Auth,
-    Json(input): Json<ResizeDisk>,
+    ApiJson(input): ApiJson<ResizeDisk>,
 ) -> Result<impl IntoResponse> {
     let config = &state.configuration.server;
     let dir = namespace_dir(config, &auth, &namespace)?;

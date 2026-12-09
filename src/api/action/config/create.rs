@@ -6,6 +6,7 @@ use crate::api::action::namespace::validation::{
     NAMESPACE_NAME_MAX, NAMESPACE_NAME_MIN, NAMESPACE_NAME_PATTERN,
 };
 use crate::api::auth::{Auth, require_namespace};
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{ViolationList, problem_response};
 use crate::models::audit_log;
@@ -68,7 +69,7 @@ pub(crate) struct ConfigInput {
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,
-    Json(input): Json<ConfigInput>,
+    ApiJson(input): ApiJson<ConfigInput>,
 ) -> Response {
     let mut violations: ViolationList = match input.validate() {
         Ok(()) => ViolationList::new(),

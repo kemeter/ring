@@ -1,4 +1,5 @@
 use crate::api::auth::Auth;
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{Violation, ViolationList, problem_response};
 use crate::events::validate_event_filter;
@@ -36,7 +37,7 @@ struct WebhookCreated {
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,
-    Json(input): Json<WebhookInput>,
+    ApiJson(input): ApiJson<WebhookInput>,
 ) -> Response {
     // Scope (`webhooks:write`) is enforced centrally by the auth middleware
     // via scope_for_route; the handler only validates and persists.

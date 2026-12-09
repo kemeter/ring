@@ -1,6 +1,7 @@
 use crate::api::action::token::validation::validate_scopes;
 use crate::api::action::token::{TokenView, find_owned};
 use crate::api::auth::Auth;
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{ViolationList, problem_response};
 use crate::models::audit_log;
@@ -27,7 +28,7 @@ pub(crate) async fn update(
     Path(id): Path<String>,
     State(pool): State<Db>,
     auth: Auth,
-    Json(input): Json<TokenUpdateInput>,
+    ApiJson(input): ApiJson<TokenUpdateInput>,
 ) -> Response {
     let existing = match find_owned(&pool, &id, &auth.user.id).await {
         Ok(t) => t,
