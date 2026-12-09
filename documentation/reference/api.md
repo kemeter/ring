@@ -96,6 +96,7 @@ Requests the API cannot read at all get the same `application/problem+json` enve
 | Status | When |
 |--------|------|
 | `400 Bad Request` | The body is not valid JSON (syntax error, truncated) |
+| `404 Not Found` | No route matches the path |
 | `413 Payload Too Large` | The body is over 2 MiB |
 | `415 Unsupported Media Type` | The `Content-Type` is not `application/json` (or `application/*+json`) |
 
