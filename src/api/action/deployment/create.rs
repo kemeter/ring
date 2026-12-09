@@ -2051,6 +2051,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_refuses_an_unknown_nested_key() {
+        let app = new_test_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+
+        let response: TestResponse = server
+            .post("/deployments")
+            .add_header("Authorization", format!("Bearer {}", token))
+            .json(&json!({
+                "runtime": "docker",
+                "name": "nginx",
+                "namespace": "ring",
+                "image": "nginx:latest",
+                "config": { "persistent_disc": true }
+            }))
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: serde_json::Value = response.json();
+        assert_eq!(
+            body["violations"][0]["property_path"],
+            "config.persistent_disc"
+        );
+        assert_eq!(body["violations"][0]["code"], "body.unknown_field");
+    }
+
+    #[tokio::test]
     async fn create_cloud_hypervisor_accepts_volumes() {
         // virtio-fs covers all three volume types on the CH runtime, so the
         // API no longer rejects them. The runtime layer is responsible for

@@ -1125,6 +1125,128 @@ fn env_resolver(text: &str, env_vars: &HashMap<String, String>) -> String {
 mod tests {
     use super::*;
 
+    /// Every field `ring apply` can send, set: the API must know each one,
+    /// since it refuses a key it would otherwise drop.
+    const FULL_MANIFEST: &str = r##"
+configs:
+  app:
+    namespace: ring
+    name: app
+    data: '{"app.conf": "x"}'
+    files:
+      extra.conf: extra.conf
+    interpolate: false
+    labels: '["team=core"]'
+deployments:
+  api:
+    namespace: ring
+    runtime: docker
+    kind: worker
+    image: nginx:1.27
+    name: api
+    replicas: 2
+    labels:
+      team: core
+    environment:
+      MODE: prod
+      TOKEN:
+        secretRef: token
+    volumes:
+      - type: config
+        source: app
+        destination: /etc/app.conf
+        driver: local
+        permission: ro
+        key: app.conf
+        on_change: live
+        reload_signal: SIGHUP
+    config:
+      image_pull_policy: IfNotPresent
+      server: registry.example.com
+      username: bot
+      password: secret
+      user:
+        id: 1000
+        group: 1000
+        privileged: false
+      image_pull_secret: registry
+      stop_timeout: 30
+      restart_interval: 24h
+      persistent_disk: true
+      cloud_init:
+        hostname: api
+        ssh_authorized_keys: ["ssh-ed25519 AAAA"]
+        users:
+          - name: ops
+            ssh_authorized_keys: ["ssh-ed25519 AAAA"]
+        user_data: "#cloud-config"
+      environment_units: [app.service]
+    command: [nginx, -g, daemon off;]
+    resources:
+      limits:
+        cpu: "1"
+        memory: 512Mi
+      requests:
+        cpu: "0.5"
+        memory: 256Mi
+    autoscale:
+      min: 1
+      max: 4
+      target_cpu: 70
+    restart:
+      base: 1s
+      cap: 1m
+      stable_after: 10m
+      on_exhaustion: fail
+      max_attempts: 5
+      backoff_limit: 3
+    health_checks:
+      - type: http
+        url: http://localhost/health
+        interval: 10s
+        timeout: 2s
+        threshold: 3
+        on_failure: restart
+        readiness: true
+        min_healthy_time: 5s
+        start_period: 30s
+    ports:
+      - published: 8080
+        target: 80
+        host_ip: 127.0.0.1
+        protocol: tcp
+    network:
+      mode: bridge
+"##;
+
+    #[test]
+    fn every_deployment_field_apply_sends_is_known_to_the_api() {
+        let config: ConfigFile = serde_norway::from_str(FULL_MANIFEST).unwrap();
+        let payload = serde_json::to_vec(&config.deployments["api"]).unwrap();
+
+        let parsed = crate::api::json::parse::<
+            crate::api::action::deployment::create::DeploymentInput,
+        >(&payload);
+
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+    }
+
+    #[test]
+    fn the_config_payloads_apply_sends_are_known_to_the_api() {
+        let config: ConfigFile = serde_norway::from_str(FULL_MANIFEST).unwrap();
+        let definition = &config.configs["app"];
+
+        let create = serde_json::to_vec(&definition.create_payload()).unwrap();
+        let created =
+            crate::api::json::parse::<crate::api::action::config::create::ConfigInput>(&create);
+        assert!(created.is_ok(), "{:?}", created.err());
+
+        let update = serde_json::to_vec(&definition.update_payload()).unwrap();
+        let updated = crate::api::json::parse::<
+            crate::api::action::config::update::UpdateConfigRequest,
+        >(&update);
+        assert!(updated.is_ok(), "{:?}", updated.err());
+    }
     #[test]
     fn test_env_resolver() {
         let mut env_vars = HashMap::new();
