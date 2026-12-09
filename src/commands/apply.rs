@@ -351,6 +351,30 @@ struct ConfigDefinition {
     labels: Option<String>,
 }
 
+impl ConfigDefinition {
+    /// Body of `POST /configs`. Built field by field: `files` and
+    /// `interpolate` drive `ring apply` itself, and the API refuses a key it
+    /// does not know.
+    fn create_payload(&self) -> serde_json::Value {
+        json!({
+            "namespace": self.namespace,
+            "name": self.name,
+            "data": self.data,
+            "labels": self.labels,
+        })
+    }
+
+    /// Body of `PUT /configs/{id}`: a config cannot move between namespaces,
+    /// so the namespace is not part of it.
+    fn update_payload(&self) -> serde_json::Value {
+        json!({
+            "name": self.name,
+            "data": self.data,
+            "labels": self.labels,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ConfigFile {
     #[serde(default)]
@@ -721,7 +745,7 @@ async fn create_config_on_server(
     let response = client
         .post(&url)
         .header("Authorization", format!("Bearer {}", auth_token))
-        .json(&json!(config))
+        .json(&config.create_payload())
         .send()
         .await
         .map_err(ApplyError::Http)?;
@@ -798,7 +822,7 @@ async fn update_config_on_server(
     }
     let response = request
         .header("Authorization", format!("Bearer {}", auth_token))
-        .json(&json!(config))
+        .json(&config.update_payload())
         .send()
         .await
         .map_err(ApplyError::Http)?;
