@@ -37,6 +37,24 @@ pub(crate) async fn update(
         );
     }
 
+    // The body is read as a map to tell an absent level from a `null` one,
+    // which leaves unknown keys to refuse here.
+    let unknown: Vec<&String> = input
+        .keys()
+        .filter(|key| *key != "security_level")
+        .collect();
+    if !unknown.is_empty() {
+        let mut violations = ViolationList::new();
+        for key in unknown {
+            violations.push(Violation::new(
+                key.as_str(),
+                "unknown field",
+                "body.unknown_field",
+            ));
+        }
+        return violations.into_response();
+    }
+
     let level = match input.get("security_level") {
         None => {
             return violation(
@@ -202,7 +220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_or_missing_level_is_refused() {
+    async fn an_unknown_or_missing_level_or_an_unknown_key_is_refused() {
         let app = app_with_namespace().await;
         for (body, code) in [
             (
@@ -214,6 +232,10 @@ mod tests {
                 "namespace.security_level.unknown",
             ),
             (json!({}), "namespace.security_level.required"),
+            (
+                json!({ "security_level": "baseline", "securty_level": "restricted" }),
+                "body.unknown_field",
+            ),
         ] {
             let response = app.patch("/namespaces/tenant-a").json(&body).await;
             response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
