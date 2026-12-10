@@ -71,6 +71,7 @@ fn parse_since(since: &str) -> Option<i32> {
     path = "/deployments/{id}/logs",
     operation_id = "getDeploymentLogs",
     tag = "deployments",
+    security(("bearer" = []), ("ticket" = [])),
     params(
         ("id" = String, Path, description = "Deployment id"),
         ("tail" = Option<u64>, Query, description = "Last lines per instance"),
@@ -79,9 +80,10 @@ fn parse_since(since: &str) -> Option<i32> {
         ("follow" = Option<bool>, Query, description = "Stream new lines as server-sent events"),
     ),
     responses(
-        (status = 200, description = "The log lines, or a `text/event-stream` with `follow=true`", body = Vec<crate::hypervisor::lifecycle_trait::Log>),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 200, description = "The log lines; with `follow=true`, a stream of server-sent events whose `data` is one `Log` each", content(
+            (Vec<crate::hypervisor::lifecycle_trait::Log> = "application/json"),
+            (String = "text/event-stream"),
+        )),
         (status = 404, description = "Not found"),
     ),
 )]

@@ -12,10 +12,10 @@ use std::time::Duration;
 use tower::{BoxError, ServiceBuilder};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use utoipa::OpenApi;
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::api::action;
+use crate::api::openapi::{ApiDoc, complete_document};
 use crate::config::config::Config;
 
 use crate::api::auth::auth_middleware;
@@ -53,38 +53,6 @@ pub(crate) struct AppState {
     pub(crate) stats_cache: StatsCacheState,
     pub(crate) exec_limiter: ExecLimiterState,
     pub(crate) http_metrics: HttpMetricsState,
-}
-
-/// What the handlers' `#[utoipa::path]` do not say: the document's header
-/// and how a client authenticates. The paths come from `routes!` in
-/// [`router`].
-#[derive(OpenApi)]
-#[openapi(
-    info(
-        title = "Ring",
-        description = "Ring's HTTP API. Every error that is not listed with a body may answer one of its own, or none.",
-        license(name = "MIT")
-    ),
-    modifiers(&BearerAuth),
-    security(("bearer" = []))
-)]
-struct ApiDoc;
-
-/// A login session token or a personal access token, as `Authorization: Bearer <token>`.
-struct BearerAuth;
-
-impl utoipa::Modify for BearerAuth {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        // utoipa fills it from the crate's `authors`: not a support contact.
-        openapi.info.contact = None;
-        openapi
-            .components
-            .get_or_insert_with(Default::default)
-            .add_security_scheme(
-                "bearer",
-                SecurityScheme::Http(HttpBuilder::new().scheme(HttpAuthScheme::Bearer).build()),
-            );
-    }
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -214,11 +182,12 @@ pub(crate) fn router(state: AppState) -> Router {
     let cors_origins = state.configuration.api.cors_origins.clone();
     let http_metrics = state.http_metrics.clone();
 
-    let (routes, openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+    let (routes, mut openapi) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(public_routes)
         .merge(streaming_routes)
         .merge(api_routes)
         .split_for_parts();
+    complete_document(&mut openapi);
     // Serialized once: the document cannot change while the server runs.
     let openapi_json = axum::body::Bytes::from(
         openapi
@@ -625,6 +594,51 @@ pub(crate) mod tests {
         assert_eq!(paths["/login"]["post"]["security"], serde_json::json!([{}]));
         assert!(paths["/deployments"]["post"].get("security").is_none());
         assert_eq!(document["security"], serde_json::json!([{ "bearer": [] }]));
+        // A stream can also be opened with a ticket in the query.
+        assert_eq!(
+            paths["/deployments/{id}/logs"]["get"]["security"],
+            serde_json::json!([{ "bearer": [] }, { "ticket": [] }])
+        );
+
+        // The shared errors come from the route's kind: the auth layer's body,
+        // the scope `scope_for_route` gives, none on `/logout`, which needs no
+        // scope, and the JSON body errors only where there is a body.
+        let create = &paths["/deployments"]["post"]["responses"];
+        assert_eq!(
+            create["401"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorMessage"
+        );
+        assert!(
+            create["403"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("`deployments:write`")
+        );
+        assert_eq!(
+            create["422"]["content"]["application/problem+json"]["schema"]["$ref"],
+            "#/components/schemas/Problem"
+        );
+        assert!(paths["/logout"]["post"]["responses"].get("403").is_none());
+        assert!(
+            paths["/deployments"]["get"]["responses"]
+                .get("422")
+                .is_none()
+        );
+        // A route's own description of a status wins.
+        assert_eq!(
+            paths["/login"]["post"]["responses"]["401"]["description"],
+            "Unknown user or wrong password"
+        );
+
+        // Request bodies refuse unknown keys at any depth.
+        let schemas = &document["components"]["schemas"];
+        assert_eq!(schemas["DeploymentInput"]["additionalProperties"], false);
+        assert_eq!(schemas["DeploymentConfig"]["additionalProperties"], false);
+        // The registry password is never returned.
+        assert_eq!(
+            schemas["DeploymentConfig"]["properties"]["password"]["writeOnly"],
+            true
+        );
 
         // Client generators name their methods after these.
         let mut ids: Vec<&str> = paths

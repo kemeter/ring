@@ -27,8 +27,6 @@ use axum::response::{IntoResponse, Response};
     ),
     responses(
         (status = 201, description = "A new secret, shown once; the old one stops working", body = crate::api::action::token::TokenCreated),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
         (status = 409, description = "The token is revoked"),
     ),

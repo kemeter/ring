@@ -27,8 +27,6 @@ struct SecretOutput {
     ),
     responses(
         (status = 200, description = "The secret, without its value", body = crate::api::action::secret::get::SecretOutput),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
     ),
 )]

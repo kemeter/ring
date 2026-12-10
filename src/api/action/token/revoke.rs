@@ -20,8 +20,6 @@ use axum::response::{IntoResponse, Response};
     ),
     responses(
         (status = 204, description = "Revoked"),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
     ),
 )]

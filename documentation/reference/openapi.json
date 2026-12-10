@@ -41,6 +41,7 @@
         "type": "object"
       },
       "Autoscale": {
+        "additionalProperties": false,
         "description": "Horizontal autoscaling policy for a deployment.\n\nOnly CPU for now. Memory is deliberately left out: long-running runtimes\n(JVM, Node) commonly hold on to memory they no longer use, so a memory-based\nrule scales up and never back down, and `memory_limit_bytes` is 0 when no\nlimit is configured, which makes a percentage meaningless. Adding\n`target_memory` later is a backward-compatible addition to this struct.",
         "properties": {
           "max": {
@@ -127,6 +128,7 @@
         "type": "object"
       },
       "ConfigInput": {
+        "additionalProperties": false,
         "properties": {
           "data": {
             "type": "string"
@@ -213,6 +215,7 @@
         "type": "object"
       },
       "DeploymentConfig": {
+        "additionalProperties": false,
         "properties": {
           "cloud_init": {
             "oneOf": [
@@ -236,20 +239,22 @@
             "type": "string"
           },
           "image_pull_secret": {
-            "description": "Name of a `Secret` (same namespace) holding registry credentials as a\nDocker `config.json` payload (`dockerconfigjson`). The scheduler decrypts\nit and fills `server`/`username`/`password` before the runtime pulls, so\nthe secret is never inlined in the manifest, the database, or the API.\nMutually exclusive with inline credentials and `use_host_auth`.",
+            "description": "Name of a `Secret` of the same namespace holding registry credentials\nas a Docker `config.json` (`dockerconfigjson`). Ring reads it when it\npulls the image, so the credentials never appear in the manifest or the\nAPI. Excludes inline credentials and `use_host_auth`.",
             "type": [
               "string",
               "null"
             ]
           },
           "password": {
+            "description": "Write-only: stored to pull the image, never returned.",
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "writeOnly": true
           },
           "persistent_disk": {
-            "description": "VM runtimes only: boot on `image` itself instead of a private copy, and\nkeep it when the instance goes, so the guest's writes survive a stop, a\ncrash or a redeploy. One instance at a time can use the disk. Skipped\nfrom serialization when `false`, like `use_host_auth`.",
+            "description": "VM runtimes only: boot on `image` itself instead of a private copy, and\nkeep it when the instance goes, so the guest's writes survive a stop, a\ncrash or a redeploy. One instance at a time can use the disk. Omitted\nfrom responses when `false`.",
             "type": "boolean"
           },
           "restart_interval": {
@@ -275,7 +280,7 @@
             ]
           },
           "use_host_auth": {
-            "description": "Opt into resolving registry credentials from the host's Docker config\n(`~/.docker/config.json`) instead of inlining `server`/`username`/\n`password`. The server must also authorize it via\n`use_host_registry_auth`; this flag only *activates* it per-deployment.\nSkipped from serialization when `false` so existing config payloads keep\ntheir byte-for-byte shape (no DB migration, no API surface change).",
+            "description": "Resolve registry credentials from the host's Docker config\n(`~/.docker/config.json`) instead of inline `server`, `username` and\n`password`. The server must also allow it with `use_host_registry_auth`.\nOmitted from responses when `false`.",
             "type": "boolean"
           },
           "user": {
@@ -335,6 +340,7 @@
         "type": "object"
       },
       "DeploymentInput": {
+        "additionalProperties": false,
         "properties": {
           "autoscale": {
             "oneOf": [
@@ -505,20 +511,14 @@
             "type": "array"
           },
           "config": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DeploymentConfig"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "$ref": "#/components/schemas/DeploymentConfig",
+            "description": "`{}` when the deployment has none, never null."
           },
           "created_at": {
             "type": "string"
           },
           "desired_replicas": {
-            "description": "The count Ring is actually reconciling towards, i.e. what the runtimes\nuse. Absent when the deployment is not autoscaled, in which case\n`replicas` is the target.\n\nThis is the *effective* value, not the raw stored decision: a policy\nedited to a narrower range applies immediately, so reporting the stored\nnumber would show a target the runtimes are not aiming at.",
+            "description": "The count Ring is actually reconciling towards, i.e. what the runtimes\nuse. Absent when the deployment is not autoscaled, in which case\n`replicas` is the target.",
             "format": "int32",
             "minimum": 0,
             "type": [
@@ -683,6 +683,7 @@
           "namespace",
           "image",
           "command",
+          "config",
           "replicas",
           "ports",
           "labels",
@@ -693,6 +694,7 @@
         "type": "object"
       },
       "DeploymentPort": {
+        "additionalProperties": false,
         "properties": {
           "host_ip": {
             "description": "Host interface to bind the published port on. Defaults to `0.0.0.0`\n(all interfaces) when omitted, preserving prior behavior. Set to\n`127.0.0.1` to expose the port on loopback only.",
@@ -879,6 +881,7 @@
             "type": "string"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "secretRef": {
                 "type": "string"
@@ -890,6 +893,18 @@
             "type": "object"
           }
         ]
+      },
+      "ErrorMessage": {
+        "description": "The body of the errors that are not RFC 7807 problems: the auth layer's\n`401` and `403`, and a few handlers'.",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
       },
       "FailureAction": {
         "enum": [
@@ -918,12 +933,13 @@
       "HealthCheck": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "interval": {
                 "type": "string"
               },
               "min_healthy_time": {
-                "description": "Anti-flap window: the readiness gate requires this check to have\nbeen green for at least this long before allowing a rolling\nupdate to drain the parent. Parsed by `parse_duration` (e.g.\n`\"10s\"`, `\"500ms\"`). Ignored when `readiness = false`. Defaults\nto the scheduler's built-in window when unset.",
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
                 "type": [
                   "string",
                   "null"
@@ -938,11 +954,11 @@
                 "type": "integer"
               },
               "readiness": {
-                "description": "When true, the rolling-update scheduler waits for this check to\npass before draining the parent. Type-agnostic: works for tcp,\nhttp and command. Only `command` readiness checks are also\npushed to Docker as a native `HEALTHCHECK` so the proxy\n(Traefik / Sozune) can gate traffic — tcp/http have no native\nDocker equivalent and are documented as Ring-only readiness.",
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
                 "type": "boolean"
               },
               "start_period": {
-                "description": "Grace period before this check's failures count against the\ndeployment. A deployment that builds at boot (e.g. `bun run\nbuild` behind Caddy) isn't ready for many seconds, and a\nreadiness probe running during that window would fail purely\nbecause the app hasn't started serving yet. The scheduler's\nreadiness deadline (`rollout_deadline_exceeded`) starts counting\nonly after this period, and it is forwarded to Docker's native\n`HEALTHCHECK start_period`. Parsed by `parse_duration`. Ignored\nwhen `readiness = false`.",
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
                 "type": [
                   "string",
                   "null"
@@ -973,11 +989,13 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "interval": {
                 "type": "string"
               },
               "min_healthy_time": {
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
                 "type": [
                   "string",
                   "null"
@@ -987,9 +1005,11 @@
                 "$ref": "#/components/schemas/FailureAction"
               },
               "readiness": {
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
                 "type": "boolean"
               },
               "start_period": {
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
                 "type": [
                   "string",
                   "null"
@@ -1023,6 +1043,7 @@
             "type": "object"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "command": {
                 "type": "string"
@@ -1031,6 +1052,7 @@
                 "type": "string"
               },
               "min_healthy_time": {
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
                 "type": [
                   "string",
                   "null"
@@ -1040,9 +1062,11 @@
                 "$ref": "#/components/schemas/FailureAction"
               },
               "readiness": {
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
                 "type": "boolean"
               },
               "start_period": {
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
                 "type": [
                   "string",
                   "null"
@@ -1219,6 +1243,7 @@
         "type": "object"
       },
       "LoginInput": {
+        "additionalProperties": false,
         "properties": {
           "password": {
             "type": "string"
@@ -1270,6 +1295,7 @@
         "type": "object"
       },
       "NamespaceInput": {
+        "additionalProperties": false,
         "properties": {
           "name": {
             "type": "string"
@@ -1311,6 +1337,7 @@
         "type": "object"
       },
       "NamespaceUpdate": {
+        "additionalProperties": false,
         "properties": {
           "security_level": {
             "oneOf": [
@@ -1330,6 +1357,7 @@
         "type": "object"
       },
       "NetworkConfig": {
+        "additionalProperties": false,
         "properties": {
           "mode": {
             "$ref": "#/components/schemas/NetworkMode"
@@ -1578,6 +1606,7 @@
         "type": "object"
       },
       "Resource": {
+        "additionalProperties": false,
         "properties": {
           "limits": {
             "oneOf": [
@@ -1603,6 +1632,7 @@
         "type": "object"
       },
       "ResourceSpec": {
+        "additionalProperties": false,
         "properties": {
           "cpu": {
             "type": [
@@ -1693,6 +1723,7 @@
         "type": "object"
       },
       "SecretInput": {
+        "additionalProperties": false,
         "properties": {
           "name": {
             "type": "string"
@@ -1778,6 +1809,7 @@
         "type": "string"
       },
       "StreamTicketInput": {
+        "additionalProperties": false,
         "properties": {
           "scope": {
             "type": "string"
@@ -1859,6 +1891,7 @@
         "type": "object"
       },
       "TokenInput": {
+        "additionalProperties": false,
         "properties": {
           "expire_at": {
             "description": "Optional RFC 3339 expiry. The CLI converts a human duration (e.g. 90d)\ninto an absolute timestamp before sending, so the API only validates\nthe format here.",
@@ -1892,6 +1925,7 @@
         "type": "object"
       },
       "TokenUpdateInput": {
+        "additionalProperties": false,
         "properties": {
           "scopes": {
             "items": {
@@ -1962,6 +1996,7 @@
         "type": "object"
       },
       "UpdateConfigRequest": {
+        "additionalProperties": false,
         "properties": {
           "data": {
             "type": "string"
@@ -1983,6 +2018,7 @@
         "type": "object"
       },
       "UserConfig": {
+        "additionalProperties": false,
         "properties": {
           "group": {
             "format": "int32",
@@ -2010,6 +2046,7 @@
         "type": "object"
       },
       "UserInput": {
+        "additionalProperties": false,
         "properties": {
           "password": {
             "type": "string"
@@ -2079,6 +2116,7 @@
         "type": "object"
       },
       "Volume": {
+        "additionalProperties": false,
         "properties": {
           "destination": {
             "type": "string"
@@ -2154,6 +2192,7 @@
         "type": "object"
       },
       "VolumeInput": {
+        "additionalProperties": false,
         "properties": {
           "backend_type": {
             "description": "Storage backend. Defaults to `local` when omitted.",
@@ -2347,6 +2386,7 @@
         "type": "object"
       },
       "WebhookInput": {
+        "additionalProperties": false,
         "properties": {
           "events": {
             "description": "Event kinds to subscribe to. Omitted or empty = all kinds.",
@@ -2407,8 +2447,15 @@
     },
     "securitySchemes": {
       "bearer": {
+        "description": "A login session token or a personal access token, as `Authorization: Bearer <token>`.",
         "scheme": "bearer",
         "type": "http"
+      },
+      "ticket": {
+        "description": "A stream ticket from `POST /auth/stream-ticket`, for a client that cannot set a header on an EventSource or a WebSocket.",
+        "in": "query",
+        "name": "ticket",
+        "type": "apiKey"
       }
     }
   },
@@ -2458,16 +2505,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -2554,16 +2608,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -2605,16 +2666,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "A config of that name exists in the namespace"
@@ -2675,16 +2743,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -2720,16 +2795,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -2794,16 +2876,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -2934,16 +3023,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -2996,16 +3092,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "A deployment of that name exists in the namespace"
@@ -3069,16 +3172,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3114,16 +3224,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3184,16 +3301,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3272,31 +3396,67 @@
             "description": "Switching to a WebSocket attached to the command"
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
             "description": "No command, or a nonsensical terminal size"
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:exec` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
           },
           "501": {
-            "description": "Exec is disabled, or the runtime does not support it"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Exec is disabled (with this body), or the runtime does not support it (with none)"
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
             "description": "Too many concurrent exec sessions"
           }
         },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "ticket": []
+          }
+        ],
         "tags": [
           "deployments"
         ]
@@ -3351,16 +3511,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3433,27 +3600,47 @@
                   },
                   "type": "array"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
               }
             },
-            "description": "The log lines, or a `text/event-stream` with `follow=true`"
+            "description": "The log lines; with `follow=true`, a stream of server-sent events whose `data` is one `Log` each"
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
           }
         },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "ticket": []
+          }
+        ],
         "tags": [
           "deployments"
         ]
@@ -3486,16 +3673,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3535,16 +3729,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -3596,16 +3797,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "A disk of that name exists"
@@ -3674,16 +3882,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3750,16 +3965,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -3927,6 +4149,16 @@
         "responses": {
           "204": {
             "description": "The presented token is revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
           }
         },
         "summary": "`POST /logout` — revoke the session (or PAT) presented as the Bearer\ncredential. The route is behind the auth middleware, so the caller is\nalready authenticated; we resolve their own token row from the presented\nsecret and revoke that exact row. A caller can therefore only ever revoke\nthe credential they are currently holding — no id, no scope gate beyond\nbeing authenticated.",
@@ -3977,16 +4209,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -4028,16 +4267,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "The namespace exists"
@@ -4099,16 +4345,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4148,16 +4401,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4214,16 +4474,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4305,16 +4572,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
           }
         },
         "summary": "`GET /namespaces/{name}/audit` — the write-action trail for a namespace,\nmost recent first. Returns an empty list for an unknown namespace (the\ntrail is keyed by name, not by a namespace row, so it stays readable even\nafter the namespace itself is gone within the retention window).",
@@ -4339,16 +4613,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -4389,16 +4670,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -4440,16 +4728,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "A secret of that name exists in the namespace"
@@ -4518,16 +4813,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4566,16 +4868,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4605,16 +4914,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           }
         },
         "summary": "List the caller's own tokens (never the secret). A user only ever sees the\ntokens they own — same self-scoping as the rest of the user-owned API. The\nroute requires the `admin` scope, enforced centrally by the auth middleware.",
@@ -4657,16 +4973,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "413": {
             "content": {
@@ -4724,16 +5047,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4769,16 +5099,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4835,16 +5172,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4917,16 +5261,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -4960,16 +5311,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -5011,16 +5369,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "The username is taken"
@@ -5077,13 +5442,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -5111,16 +5486,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -5169,16 +5551,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -5252,16 +5641,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -5303,16 +5699,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:write` scope, or access to the namespace involved"
           },
           "409": {
             "description": "A volume of that name exists in the namespace"
@@ -5381,16 +5784,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -5429,16 +5839,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -5468,16 +5885,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:read` scope, or access to the namespace involved"
           }
         },
         "tags": [
@@ -5519,16 +5943,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:write` scope, or access to the namespace involved"
           },
           "413": {
             "content": {
@@ -5586,16 +6017,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:write` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"
@@ -5637,16 +6075,23 @@
           },
           "401": {
             "content": {
-              "application/problem+json": {
+              "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/ErrorMessage"
                 }
               }
             },
             "description": "Missing, invalid or revoked token"
           },
           "403": {
-            "description": "The token lacks the scope, or the namespace, this needs"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:read` scope, or access to the namespace involved"
           },
           "404": {
             "description": "Not found"

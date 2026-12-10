@@ -43,13 +43,7 @@ pub(crate) struct NamespaceInput {
     request_body = crate::api::action::namespace::create::NamespaceInput,
     responses(
         (status = 201, description = "The namespace", body = crate::api::dto::namespace::NamespaceOutput),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 409, description = "The namespace exists"),
-        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn create(

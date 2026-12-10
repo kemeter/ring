@@ -51,7 +51,9 @@ pub(crate) struct DeploymentOutput {
     pub(crate) namespace: String,
     pub(crate) image: String,
     pub(crate) command: Vec<String>,
+    /// `{}` when the deployment has none, never null.
     #[serde(serialize_with = "serialize_option_deployment_config")]
+    #[schema(value_type = DeploymentConfig, required = true)]
     pub(crate) config: Option<DeploymentConfig>,
     /// What the manifest declared. On an autoscaled deployment this is the
     /// starting count, NOT the number of instances currently targeted — read
@@ -63,10 +65,10 @@ pub(crate) struct DeploymentOutput {
     /// The count Ring is actually reconciling towards, i.e. what the runtimes
     /// use. Absent when the deployment is not autoscaled, in which case
     /// `replicas` is the target.
-    ///
-    /// This is the *effective* value, not the raw stored decision: a policy
-    /// edited to a narrower range applies immediately, so reporting the stored
-    /// number would show a target the runtimes are not aiming at.
+    //
+    // This is the *effective* value, not the raw stored decision: a policy
+    // edited to a narrower range applies immediately, so reporting the stored
+    // number would show a target the runtimes are not aiming at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) desired_replicas: Option<u32>,
     /// The manifest's `restart` block, absent when it has none.

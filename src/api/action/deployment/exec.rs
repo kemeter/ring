@@ -175,6 +175,7 @@ fn status_for(error: &ExecError) -> StatusCode {
     path = "/deployments/{id}/exec",
     operation_id = "execInDeployment",
     tag = "deployments",
+    security(("bearer" = []), ("ticket" = [])),
     params(
         ("id" = String, Path, description = "Deployment id"),
         ("command" = Vec<String>, Query, description = "argv, one value per argument"),
@@ -185,12 +186,10 @@ fn status_for(error: &ExecError) -> StatusCode {
     ),
     responses(
         (status = 101, description = "Switching to a WebSocket attached to the command"),
-        (status = 400, description = "No command, or a nonsensical terminal size"),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
+        (status = 400, description = "No command, or a nonsensical terminal size", body = crate::api::openapi::ErrorMessage),
         (status = 404, description = "Not found"),
-        (status = 501, description = "Exec is disabled, or the runtime does not support it"),
-        (status = 503, description = "Too many concurrent exec sessions"),
+        (status = 501, description = "Exec is disabled (with this body), or the runtime does not support it (with none)", body = crate::api::openapi::ErrorMessage),
+        (status = 503, description = "Too many concurrent exec sessions", body = crate::api::openapi::ErrorMessage),
     ),
 )]
 pub(crate) async fn exec(

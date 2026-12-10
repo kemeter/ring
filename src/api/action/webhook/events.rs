@@ -33,8 +33,6 @@ const MAX_LIMIT: i64 = 200;
     ),
     responses(
         (status = 200, description = "Events waiting for delivery", body = Vec<crate::models::event_queue::QueuedEvent>),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
     ),
 )]

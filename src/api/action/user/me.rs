@@ -9,7 +9,6 @@ use axum::{Json, response::IntoResponse};
     tag = "users",
     responses(
         (status = 200, description = "The caller", body = crate::api::dto::user::UserOutput),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn me(user: User) -> impl IntoResponse {

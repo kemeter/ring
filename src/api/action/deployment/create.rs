@@ -1485,14 +1485,8 @@ pub(crate) struct CreateQueryParams {
     request_body = crate::api::action::deployment::create::DeploymentInput,
     responses(
         (status = 201, description = "The deployment, pending", body = crate::api::dto::deployment::DeploymentOutput),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 409, description = "A deployment of that name exists in the namespace"),
         (status = 503, description = "The runtime is not available on this node"),
-        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn create(

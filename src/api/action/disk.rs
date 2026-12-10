@@ -261,8 +261,6 @@ async fn deployments(state: &AppState) -> Result<Vec<Deployment>> {
     ),
     responses(
         (status = 200, description = "The namespace's disks", body = Vec<crate::api::action::disk::Disk>),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
     ),
 )]
 pub(crate) async fn list(
@@ -334,13 +332,7 @@ impl Drop for StagedDisk {
     request_body = crate::api::action::disk::CreateDisk,
     responses(
         (status = 201, description = "The disk", body = crate::api::action::disk::Disk),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 409, description = "A disk of that name exists"),
-        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn create(
@@ -423,14 +415,8 @@ pub(crate) async fn create(
     request_body = crate::api::action::disk::ResizeDisk,
     responses(
         (status = 200, description = "The disk", body = crate::api::action::disk::Disk),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
         (status = 409, description = "A running deployment uses the disk"),
-        (status = 400, description = "The body is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 413, description = "The body is over 2 MiB", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 415, description = "The `Content-Type` is not JSON", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 422, description = "A field is missing, invalid or unknown", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn resize(
@@ -476,8 +462,6 @@ pub(crate) async fn resize(
     ),
     responses(
         (status = 204, description = "Deleted"),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
         (status = 409, description = "A deployment uses the disk"),
     ),

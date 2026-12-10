@@ -15,8 +15,6 @@ use axum::response::{IntoResponse, Response};
     tag = "webhooks",
     responses(
         (status = 200, description = "The webhooks, without their secrets", body = Vec<crate::api::action::webhook::WebhookView>),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
     ),
 )]
 pub(crate) async fn list(State(pool): State<Db>, _auth: Auth) -> Response {

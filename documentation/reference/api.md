@@ -1340,7 +1340,7 @@ Returns information about the host running the Ring server.
 
 ## Error format
 
-Ring's error responses are [RFC 7807 `application/problem+json`](https://datatracker.ietf.org/doc/html/rfc7807). Validation failures carry a `violations[]` array (see [Validation errors](#validation-errors)); non-validation problems (conflicts, not-found, unauthorized, server errors) carry the same envelope without the array:
+Ring's error responses are [RFC 7807 `application/problem+json`](https://datatracker.ietf.org/doc/html/rfc7807). Validation failures carry a `violations[]` array (see [Validation errors](#validation-errors)); non-validation problems (conflicts, not-found, server errors) carry the same envelope without the array:
 
 ```
 HTTP/1.1 409 Conflict
@@ -1355,7 +1355,7 @@ Content-Type: application/problem+json
 }
 ```
 
-A few read endpoints (e.g. `GET` lookups, `DELETE` referenced-secret checks) still serve the legacy `{"error": "..."}` body; those will move next. Clients should branch on the `Content-Type` header to pick the parser.
+The `401` and `403` of the auth layer, the errors of `exec`, and a few read endpoints (e.g. `GET` lookups, `DELETE` referenced-secret checks) still serve the legacy `{"error": "..."}` body in `application/json`; those will move next. The [OpenAPI document](#openapi) says which body each status has. Clients should branch on the `Content-Type` header to pick the parser.
 
 ## Examples
 

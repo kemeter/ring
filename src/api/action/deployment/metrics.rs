@@ -17,8 +17,6 @@ use crate::models::deployments;
     ),
     responses(
         (status = 200, description = "Resource usage of the running instances", body = crate::api::dto::stats::DeploymentStatsOutput),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
     ),
 )]

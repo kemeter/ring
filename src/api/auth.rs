@@ -113,7 +113,7 @@ fn ticket_param(req: &Request) -> Option<String> {
 ///
 /// Namespace boundaries are NOT expressed here: a resource's namespace is only
 /// known after it is loaded, so handlers re-check it via [`require_namespace`].
-fn scope_for_route(method: &Method, matched_path: &str) -> Option<&'static str> {
+pub(crate) fn scope_for_route(method: &Method, matched_path: &str) -> Option<&'static str> {
     let is_read = matches!(*method, Method::GET);
     match matched_path {
         // Deployments (logs/events/metrics/health-checks are all reads).

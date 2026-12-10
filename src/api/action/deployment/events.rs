@@ -38,8 +38,6 @@ type EventsResponse = Vec<deployment_event::DeploymentEvent>;
     ),
     responses(
         (status = 200, description = "Most recent first", body = Vec<crate::models::deployment_event::DeploymentEvent>),
-        (status = 401, description = "Missing, invalid or revoked token", body = crate::api::validation::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "The token lacks the scope, or the namespace, this needs"),
         (status = 404, description = "Not found"),
     ),
 )]
