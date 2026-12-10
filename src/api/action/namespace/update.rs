@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -24,7 +25,7 @@ pub(crate) async fn update(
     State(pool): State<Db>,
     State(configuration): State<std::sync::Arc<Config>>,
     auth: Auth,
-    Json(input): Json<serde_json::Map<String, serde_json::Value>>,
+    ApiJson(input): ApiJson<serde_json::Map<String, serde_json::Value>>,
 ) -> Response {
     if let AuthSource::Token { namespaces, .. } = &auth.source
         && !namespaces.is_empty()

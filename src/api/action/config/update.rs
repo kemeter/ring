@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http::StatusCode};
@@ -66,7 +67,7 @@ pub(crate) async fn update(
     State(pool): State<Db>,
     State(runtimes): State<RuntimeMap>,
     auth: Auth,
-    Json(request): Json<UpdateConfigRequest>,
+    ApiJson(request): ApiJson<UpdateConfigRequest>,
 ) -> Response {
     let mut violations: ViolationList = match request.validate() {
         Ok(()) => ViolationList::new(),

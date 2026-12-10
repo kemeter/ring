@@ -5,6 +5,7 @@ use crate::api::action::secret::validation::{
     SECRET_NAME_MAX, SECRET_NAME_MIN, SECRET_NAME_PATTERN, SECRET_VALUE_MAX,
 };
 use crate::api::auth::{Auth, require_namespace};
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{ViolationList, problem_response};
 use crate::models::audit_log;
@@ -69,7 +70,7 @@ struct SecretOutput {
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,
-    Json(input): Json<SecretInput>,
+    ApiJson(input): ApiJson<SecretInput>,
 ) -> Response {
     if let Err(errs) = input.validate() {
         let violations: ViolationList = errs.into();

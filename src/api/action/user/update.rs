@@ -2,6 +2,7 @@ use crate::api::action::user::validation::{
     PASSWORD_MAX, PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN, USERNAME_PATTERN,
 };
 use crate::api::auth::{Auth, AuthSource, require_scope};
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{ViolationList, problem_response};
 use crate::models::token::TokenKind;
@@ -20,7 +21,7 @@ pub(crate) async fn update(
     State(pool): State<Db>,
     Path(id): Path<String>,
     auth: Auth,
-    Json(input): Json<UserInput>,
+    ApiJson(input): ApiJson<UserInput>,
 ) -> Result<impl IntoResponse, impl IntoResponse> {
     // Authorization has two tiers.
     //

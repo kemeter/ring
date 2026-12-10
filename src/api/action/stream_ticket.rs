@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use axum::{
     Json,
     extract::State,
@@ -37,7 +38,7 @@ pub(crate) async fn stream_ticket(
     auth: Auth,
     State(pool): State<Db>,
     State(store): State<TicketStoreState>,
-    Json(input): Json<StreamTicketInput>,
+    ApiJson(input): ApiJson<StreamTicketInput>,
 ) -> Response {
     let (deployment_id, required_scope) =
         if let Some(id) = input.scope.strip_prefix("deployment:logs:") {

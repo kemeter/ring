@@ -1,3 +1,4 @@
+use crate::api::json::ApiJson;
 use chrono::Utc;
 use std::borrow::Cow;
 use uuid::Uuid;
@@ -1479,7 +1480,7 @@ pub(crate) async fn create(
     State(configuration): State<std::sync::Arc<crate::config::config::Config>>,
     auth: Auth,
     Query(params): Query<CreateQueryParams>,
-    Json(input): Json<DeploymentInput>,
+    ApiJson(input): ApiJson<DeploymentInput>,
 ) -> impl IntoResponse {
     // Accumulate every validation error in one pass: a manifest that
     // violates several rules surfaces the full list in one response so

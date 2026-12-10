@@ -207,6 +207,9 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(public_routes)
         .merge(streaming_routes)
         .merge(api_routes)
+        // An unknown path gets the problem+json envelope every other error
+        // uses. The fallback runs no auth layer, so it stays a 404, never a 401.
+        .fallback(not_found)
         .with_state(state)
         // One tracing span and one duration measurement per request (OTel
         // HTTP-server semconv). Outermost so it wraps every route, auth and
@@ -244,6 +247,14 @@ pub(crate) fn router(state: AppState) -> Router {
     }
 
     app
+}
+
+async fn not_found() -> axum::response::Response {
+    crate::api::validation::problem_response(
+        StatusCode::NOT_FOUND,
+        "Not Found",
+        "no route matches this path",
+    )
 }
 
 pub(crate) async fn start(
@@ -513,5 +524,33 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_path_is_a_404_problem_without_auth() {
+        let app = new_test_app().await;
+        let server = TestServer::new(app);
+
+        let response = server.get("/no-such-route").await;
+
+        assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(response.header("content-type"), "application/problem+json");
+        let body: serde_json::Value = response.json();
+        assert_eq!(body["status"], 404);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_body_is_a_problem_on_a_real_route() {
+        let app = new_test_app().await;
+        let server = TestServer::new(app);
+
+        let response = server
+            .post("/login")
+            .content_type("application/json")
+            .bytes("{\"username\":".into())
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.header("content-type"), "application/problem+json");
     }
 }

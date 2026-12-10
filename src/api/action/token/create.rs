@@ -3,6 +3,7 @@ use crate::api::action::token::validation::{
     TOKEN_NAME_MAX, TOKEN_NAME_MIN, TOKEN_NAME_PATTERN, validate_scopes,
 };
 use crate::api::auth::Auth;
+use crate::api::json::ApiJson;
 use crate::api::server::Db;
 use crate::api::validation::{Violation, ViolationList, problem_response};
 use crate::models::audit_log;
@@ -45,7 +46,7 @@ pub(crate) struct TokenInput {
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,
-    Json(input): Json<TokenInput>,
+    ApiJson(input): ApiJson<TokenInput>,
 ) -> Response {
     // Minting a token is a full-access action: the route requires the `admin`
     // scope, enforced centrally by the auth middleware (a human session passes
