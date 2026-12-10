@@ -90,6 +90,7 @@ Key points for clients:
 - **Stable `code` slugs.** `user.username.length`, `user.username.format`, `user.password.length`, etc. Branch on `code` rather than parsing `message`, which is human text and may change for clarity.
 - **`detail`** mirrors what a CLI tool prints: one line per violation, `<property_path>: <message>`. Useful for logging without parsing the structured `violations` array.
 - A body of the wrong shape (missing field, wrong type, unknown enum value) is also a `422`, with a single violation whose `property_path` names the field (`config.user.id`, `volumes[0].type`) and whose `code` is `body.required` or `body.invalid`.
+- **Unknown keys are refused.** A key the endpoint does not know, at any depth, is a `422` with one violation per key, `code: "body.unknown_field"` and the key's path (`config.persistent_disc`). Keys inside a health check or an environment value are not checked yet.
 
 Requests the API cannot read at all get the same `application/problem+json` envelope, with an empty `violations` array:
 

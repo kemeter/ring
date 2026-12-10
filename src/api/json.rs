@@ -9,7 +9,7 @@
 //! - body over the size limit → `413`
 //! - malformed or truncated JSON → `400`
 //! - well-formed JSON of the wrong shape (missing field, wrong type, unknown
-//!   enum value) → `422`, with one violation whose `property_path` names the
+//!   enum value, a key the endpoint does not know) → `422`, with one violation whose `property_path` names the
 //!   offending field (`config.user.id`, `volumes[0].type`)
 
 use axum::body::Bytes;
@@ -48,27 +48,91 @@ where
             )
         })?;
 
-        let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
-        let value = serde_path_to_error::deserialize(&mut deserializer).map_err(rejection)?;
-        // Trailing characters after the value are a syntax error too, as with `Json`.
-        deserializer
-            .end()
-            .map_err(|e| problem_response(StatusCode::BAD_REQUEST, "Bad Request", e.to_string()))?;
-        Ok(ApiJson(value))
+        parse(&bytes)
+            .map(ApiJson)
+            .map_err(IntoResponse::into_response)
     }
 }
 
-fn rejection(err: serde_path_to_error::Error<serde_json::Error>) -> Response {
-    let path = err.path().to_string();
-    let inner = err.into_inner();
-    if inner.classify() != Category::Data {
-        return problem_response(StatusCode::BAD_REQUEST, "Bad Request", inner.to_string());
-    }
+/// Why a body could not be turned into a `T`.
+#[derive(Debug)]
+pub(crate) enum BodyError {
+    /// Not JSON at all: `400`.
+    Syntax(String),
+    /// JSON of the wrong shape: `422` on that path.
+    Data { path: String, message: String },
+    /// Keys `T` does not know, by path: `422` with one violation each.
+    Unknown(Vec<String>),
+}
 
-    let message = without_position(&inner.to_string()).to_string();
-    let mut violations = ViolationList::new();
-    violations.push(data_violation(&path, message));
-    violations.into_response()
+/// Decode `bytes` into `T`, refusing any key `T` would silently drop, at
+/// any depth. Done here rather than with `#[serde(deny_unknown_fields)]` on
+/// every struct: the models are also read back from the database, where a
+/// field removed since must keep loading.
+///
+/// Keys inside an internally tagged or untagged enum (a health check, an
+/// environment value) go through serde's buffering and are not seen.
+pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BodyError> {
+    let mut unknown = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut record = |path: serde_ignored::Path| unknown.push(ignored_path(&path));
+    let tracked = serde_ignored::Deserializer::new(&mut deserializer, &mut record);
+    let value = serde_path_to_error::deserialize(tracked).map_err(|err| {
+        let path = err.path().to_string();
+        let inner = err.into_inner();
+        if inner.classify() == Category::Data {
+            BodyError::Data {
+                path,
+                message: without_position(&inner.to_string()).to_string(),
+            }
+        } else {
+            BodyError::Syntax(inner.to_string())
+        }
+    })?;
+    // Trailing characters after the value are a syntax error too, as with `Json`.
+    deserializer
+        .end()
+        .map_err(|e| BodyError::Syntax(e.to_string()))?;
+    if unknown.is_empty() {
+        Ok(value)
+    } else {
+        Err(BodyError::Unknown(unknown))
+    }
+}
+
+impl IntoResponse for BodyError {
+    fn into_response(self) -> Response {
+        match self {
+            BodyError::Syntax(message) => {
+                problem_response(StatusCode::BAD_REQUEST, "Bad Request", message)
+            }
+            BodyError::Data { path, message } => {
+                let mut violations = ViolationList::new();
+                violations.push(data_violation(&path, message));
+                violations.into_response()
+            }
+            BodyError::Unknown(paths) => {
+                let mut violations = ViolationList::new();
+                for path in paths {
+                    violations.push(Violation::new(path, "unknown field", "body.unknown_field"));
+                }
+                violations.into_response()
+            }
+        }
+    }
+}
+
+/// `volumes[0].sourse`, the notation `serde_path_to_error` uses too.
+fn ignored_path(path: &serde_ignored::Path) -> String {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => String::new(),
+        Path::Seq { parent, index } => format!("{}[{index}]", ignored_path(parent)),
+        Path::Map { parent, key } => join(&ignored_path(parent), key),
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => ignored_path(parent),
+    }
 }
 
 /// Turn a serde data error into a violation. serde reports a missing field
@@ -292,6 +356,47 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["violations"][0]["property_path"], "kind");
+    }
+
+    #[tokio::test]
+    async fn unknown_keys_are_a_422_listing_each_path() {
+        let (status, _, body) = send(
+            Some("application/json"),
+            r#"{"name":"a","nmae":"b","user":{"id":1,"uid":2}}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let mut paths: Vec<_> = body["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                assert_eq!(v["code"], "body.unknown_field");
+                v["property_path"].as_str().unwrap().to_string()
+            })
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["nmae", "user.uid"]);
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_list_item_is_indexed() {
+        #[allow(dead_code)]
+        #[derive(Deserialize, Debug)]
+        struct Item {
+            id: u32,
+        }
+        let err = parse::<Vec<Item>>(br#"[{"id":1},{"id":2,"x":0}]"#).unwrap_err();
+        match err {
+            BodyError::Unknown(paths) => assert_eq!(paths, ["[1].x"]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_free_form_map_accepts_any_key() {
+        let parsed = parse::<serde_json::Map<String, serde_json::Value>>(br#"{"any":1}"#);
+        assert!(parsed.is_ok());
     }
 
     #[test]

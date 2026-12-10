@@ -4,6 +4,13 @@ What to change when moving from one Ring version to the next. Only the steps tha
 
 ## Upgrade to 0.14
 
+### Unknown keys in request bodies
+
+The API used to drop any key of a JSON body it did not know, at any depth: a typo such as `config.persistent_disc` was accepted and ignored. Such a body is now refused with `422`, one violation per unknown key (`code: "body.unknown_field"`, `property_path: "config.persistent_disc"`).
+
+- Update the CLI along with the server: an older `ring apply` sends keys of its own (`files`, `interpolate`, and `namespace` on a config update).
+- Scripts and integrations calling the API directly must send only the documented fields.
+
 ### API listen address
 
 The server used to listen on the `host` of the current context, which `ring init` set to the machine's LAN IP. It now listens on `[server] bind`, `127.0.0.1` by default, so the API is no longer reachable from other machines until you choose to expose it.
