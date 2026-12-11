@@ -119,10 +119,10 @@ The endpoints that produce validation errors are flagged in their sections below
 
 Check the server is up. Does not require authentication.
 
-**Response:** always `200` while the server runs. `state` is `DEGRADED` while a runtime whose daemon was unreachable at startup has not answered yet: its deployments wait, and new ones are refused, until it does.
+**Response:** always `200` while the server runs. `state` is `DEGRADED` while a runtime whose daemon was unreachable at startup has not answered yet: its deployments wait, and new ones are refused, until it does. `version` is the Ring version, so a client can tell which fields this API knows.
 
 ```json
-{ "state": "DEGRADED", "runtimes": { "docker": "DOWN", "podman": "UP" } }
+{ "state": "DEGRADED", "version": "0.14.0", "runtimes": { "docker": "DOWN", "podman": "UP" } }
 ```
 
 ### `GET /metrics`
