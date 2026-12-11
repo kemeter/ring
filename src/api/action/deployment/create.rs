@@ -1203,7 +1203,7 @@ fn cloud_hypervisor_ignored_fields(deployment: &Deployment) -> Vec<String> {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
+#[derive(Default, utoipa::ToSchema)]
 pub enum VolumeType {
     #[default]
     Bind,
@@ -1212,21 +1212,21 @@ pub enum VolumeType {
     Secret,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Driver {
     Local,
     Nfs,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
     Ro,
     Rw,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 pub struct Volume {
     pub r#type: VolumeType,
 
@@ -1421,14 +1421,14 @@ impl Validate for Volume {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
+#[derive(Default, utoipa::ToSchema)]
 pub enum DeploymentKind {
     #[default]
     Worker,
     Job,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct DeploymentInput {
     #[serde(default)]
     kind: DeploymentKind,
@@ -1474,6 +1474,21 @@ pub(crate) struct CreateQueryParams {
     force: bool,
 }
 
+#[utoipa::path(
+    post,
+    path = "/deployments",
+    operation_id = "createDeployment",
+    tag = "deployments",
+    params(
+        ("force" = Option<bool>, Query, description = "Replace a running deployment of the same name even when nothing changed"),
+    ),
+    request_body = crate::api::action::deployment::create::DeploymentInput,
+    responses(
+        (status = 201, description = "The deployment, pending", body = crate::api::dto::deployment::DeploymentOutput),
+        (status = 409, description = "A deployment of that name exists in the namespace"),
+        (status = 503, description = "The runtime is not available on this node"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     State(runtimes): State<RuntimeMap>,

@@ -21,6 +21,21 @@ struct Message {
     message: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}/health-checks",
+    operation_id = "listDeploymentHealthChecks",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+        ("limit" = Option<u32>, Query),
+        ("latest" = Option<bool>, Query, description = "Only the latest result of each check"),
+    ),
+    responses(
+        (status = 200, description = "Most recent first", body = Vec<crate::models::health_check_logs::HealthCheckResultRecord>),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get_health_checks(
     Path(deployment_id): Path<String>,
     Query(params): Query<HealthCheckQuery>,

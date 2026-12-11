@@ -77,7 +77,7 @@ impl From<io::Error> for DiskError {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateDisk {
     name: String,
@@ -85,15 +85,16 @@ pub(crate) struct CreateDisk {
     base_image: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResizeDisk {
     size_bytes: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct Disk {
     name: String,
+    #[schema(value_type = String)]
     path: PathBuf,
     size_bytes: u64,
     deployments: Vec<String>,
@@ -250,6 +251,18 @@ async fn deployments(state: &AppState) -> Result<Vec<Deployment>> {
         .map_err(DiskError::internal)
 }
 
+#[utoipa::path(
+    get,
+    path = "/disks/{namespace}",
+    operation_id = "listDisks",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+    ),
+    responses(
+        (status = 200, description = "The namespace's disks", body = Vec<crate::api::action::disk::Disk>),
+    ),
+)]
 pub(crate) async fn list(
     Path(namespace): Path<String>,
     State(state): State<AppState>,
@@ -308,6 +321,20 @@ impl Drop for StagedDisk {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/disks/{namespace}",
+    operation_id = "createDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+    ),
+    request_body = crate::api::action::disk::CreateDisk,
+    responses(
+        (status = 201, description = "The disk", body = crate::api::action::disk::Disk),
+        (status = 409, description = "A disk of that name exists"),
+    ),
+)]
 pub(crate) async fn create(
     Path(namespace): Path<String>,
     State(state): State<AppState>,
@@ -376,6 +403,22 @@ pub(crate) async fn create(
     ))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/disks/{namespace}/{name}",
+    operation_id = "resizeDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+        ("name" = String, Path, description = "Disk file name"),
+    ),
+    request_body = crate::api::action::disk::ResizeDisk,
+    responses(
+        (status = 200, description = "The disk", body = crate::api::action::disk::Disk),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "A running deployment uses the disk"),
+    ),
+)]
 pub(crate) async fn resize(
     Path((namespace, name)): Path<(String, String)>,
     State(state): State<AppState>,
@@ -408,6 +451,21 @@ pub(crate) async fn resize(
     )))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/disks/{namespace}/{name}",
+    operation_id = "deleteDisk",
+    tag = "disks",
+    params(
+        ("namespace" = String, Path),
+        ("name" = String, Path, description = "Disk file name"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "A deployment uses the disk"),
+    ),
+)]
 pub(crate) async fn delete(
     Path((namespace, name)): Path<(String, String)>,
     State(state): State<AppState>,

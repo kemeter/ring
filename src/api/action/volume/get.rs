@@ -8,7 +8,7 @@ use crate::api::auth::{Auth, require_namespace};
 use crate::api::server::Db;
 use crate::models::volumes;
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct VolumeOutput {
     id: String,
     created_at: String,
@@ -21,6 +21,19 @@ struct VolumeOutput {
     labels: std::collections::HashMap<String, String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/volumes/{id}",
+    operation_id = "getVolume",
+    tag = "volumes",
+    params(
+        ("id" = String, Path, description = "Volume id"),
+    ),
+    responses(
+        (status = 200, description = "The volume", body = crate::api::action::volume::get::VolumeOutput),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     State(pool): State<Db>,

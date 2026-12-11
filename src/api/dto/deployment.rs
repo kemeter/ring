@@ -30,7 +30,7 @@ where
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct DeploymentOutput {
     pub(crate) id: String,
     pub(crate) created_at: String,
@@ -51,7 +51,9 @@ pub(crate) struct DeploymentOutput {
     pub(crate) namespace: String,
     pub(crate) image: String,
     pub(crate) command: Vec<String>,
+    /// `{}` when the deployment has none, never null.
     #[serde(serialize_with = "serialize_option_deployment_config")]
+    #[schema(value_type = DeploymentConfig, required = true)]
     pub(crate) config: Option<DeploymentConfig>,
     /// What the manifest declared. On an autoscaled deployment this is the
     /// starting count, NOT the number of instances currently targeted — read
@@ -63,10 +65,10 @@ pub(crate) struct DeploymentOutput {
     /// The count Ring is actually reconciling towards, i.e. what the runtimes
     /// use. Absent when the deployment is not autoscaled, in which case
     /// `replicas` is the target.
-    ///
-    /// This is the *effective* value, not the raw stored decision: a policy
-    /// edited to a narrower range applies immediately, so reporting the stored
-    /// number would show a target the runtimes are not aiming at.
+    //
+    // This is the *effective* value, not the raw stored decision: a policy
+    // edited to a narrower range applies immediately, so reporting the stored
+    // number would show a target the runtimes are not aiming at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) desired_replicas: Option<u32>,
     /// The manifest's `restart` block, absent when it has none.
@@ -161,7 +163,7 @@ impl DeploymentOutput {
 
 /// Why a deployment is backing off or failed: a stable `reason` to branch on
 /// and a human-readable `message`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
 pub(crate) struct FailureOutput {
     pub(crate) reason: String,
     pub(crate) message: String,
@@ -170,14 +172,14 @@ pub(crate) struct FailureOutput {
 /// One running instance of a deployment. `address` is the routable guest IP
 /// (present for VM runtimes and Docker containers that joined a network);
 /// `None` when the instance has no reachable address (e.g. no published ports).
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct DeploymentInstance {
     pub(crate) id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) address: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct DeploymentVolume {
     #[serde(default)]
     pub(crate) r#type: String,

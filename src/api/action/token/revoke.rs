@@ -10,6 +10,19 @@ use axum::response::{IntoResponse, Response};
 
 // Route requires the `admin` scope (enforced centrally). Ownership is enforced
 // per-token by `find_owned`: a user only ever revokes their own tokens.
+#[utoipa::path(
+    delete,
+    path = "/tokens/{id}",
+    operation_id = "revokeToken",
+    tag = "tokens",
+    params(
+        ("id" = String, Path, description = "Token id"),
+    ),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn revoke(Path(id): Path<String>, State(pool): State<Db>, auth: Auth) -> Response {
     let existing = match find_owned(&pool, &id, &auth.user.id).await {
         Ok(t) => t,

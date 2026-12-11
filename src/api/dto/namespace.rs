@@ -2,7 +2,7 @@ use crate::models::namespace::Namespace;
 use crate::models::security_level::SecurityLevel;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct NamespaceOutput {
     pub id: String,
     pub created_at: String,

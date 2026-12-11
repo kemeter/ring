@@ -17,6 +17,17 @@ use validator::Validate;
 // boxing it here would only move the allocation, as `require_scope` and the
 // token handlers already concluded.
 #[allow(clippy::result_large_err)]
+#[utoipa::path(
+    post,
+    path = "/users",
+    operation_id = "createUser",
+    tag = "users",
+    request_body = crate::api::action::user::create::UserInput,
+    responses(
+        (status = 201, description = "The user", body = crate::api::dto::user::UserOutput),
+        (status = 409, description = "The username is taken"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     ApiJson(input): ApiJson<UserInput>,
@@ -80,7 +91,7 @@ pub(crate) async fn create(
     Ok((StatusCode::CREATED, Json(output)))
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct UserInput {
     #[validate(
         length(

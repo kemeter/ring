@@ -8,6 +8,15 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+#[utoipa::path(
+    get,
+    path = "/webhooks",
+    operation_id = "listWebhooks",
+    tag = "webhooks",
+    responses(
+        (status = 200, description = "The webhooks, without their secrets", body = Vec<crate::api::action::webhook::WebhookView>),
+    ),
+)]
 pub(crate) async fn list(State(pool): State<Db>, _auth: Auth) -> Response {
     // Scope (`webhooks:read`) is enforced centrally by the auth middleware.
     match webhook::find_all(&pool).await {

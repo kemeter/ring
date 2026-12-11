@@ -17,6 +17,21 @@ pub(crate) struct DeleteQuery {
     force: bool,
 }
 
+#[utoipa::path(
+    delete,
+    path = "/volumes/{id}",
+    operation_id = "deleteVolume",
+    tag = "volumes",
+    params(
+        ("id" = String, Path, description = "Volume id"),
+        ("force" = Option<bool>, Query),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "Deployments use the volume; `force=true` deletes it anyway"),
+    ),
+)]
 pub(crate) async fn delete(
     Path(id): Path<String>,
     Query(query): Query<DeleteQuery>,

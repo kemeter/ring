@@ -10,7 +10,7 @@ fn default_readiness() -> bool {
     false
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(tag = "type")]
 pub(crate) enum HealthCheck {
     #[serde(rename = "tcp")]
@@ -21,30 +21,21 @@ pub(crate) enum HealthCheck {
         #[serde(default = "default_threshold")]
         threshold: u32,
         on_failure: FailureAction,
-        /// When true, the rolling-update scheduler waits for this check to
-        /// pass before draining the parent. Type-agnostic: works for tcp,
-        /// http and command. Only `command` readiness checks are also
-        /// pushed to Docker as a native `HEALTHCHECK` so the proxy
-        /// (Traefik / Sozune) can gate traffic — tcp/http have no native
-        /// Docker equivalent and are documented as Ring-only readiness.
+        /// When true, a rolling update waits for this check to pass before it
+        /// stops the previous deployment. Only a `command` check also becomes
+        /// the container's Docker `HEALTHCHECK`, which a reverse proxy in
+        /// front can use to gate traffic.
         #[serde(default = "default_readiness")]
         readiness: bool,
-        /// Anti-flap window: the readiness gate requires this check to have
-        /// been green for at least this long before allowing a rolling
-        /// update to drain the parent. Parsed by `parse_duration` (e.g.
-        /// `"10s"`, `"500ms"`). Ignored when `readiness = false`. Defaults
-        /// to the scheduler's built-in window when unset.
+        /// How long the check must stay green before a rolling update stops
+        /// the previous deployment, e.g. `"10s"`. Only with `readiness`; the
+        /// server's own window when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_healthy_time: Option<String>,
-        /// Grace period before this check's failures count against the
-        /// deployment. A deployment that builds at boot (e.g. `bun run
-        /// build` behind Caddy) isn't ready for many seconds, and a
-        /// readiness probe running during that window would fail purely
-        /// because the app hasn't started serving yet. The scheduler's
-        /// readiness deadline (`rollout_deadline_exceeded`) starts counting
-        /// only after this period, and it is forwarded to Docker's native
-        /// `HEALTHCHECK start_period`. Parsed by `parse_duration`. Ignored
-        /// when `readiness = false`.
+        /// Grace period before the check's failures count, for an
+        /// application that takes a while to start, e.g. `"30s"`. The rollout
+        /// deadline starts after it, and a Docker `HEALTHCHECK` gets it as its
+        /// `start_period`. Only with `readiness`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_period: Option<String>,
     },
@@ -56,10 +47,21 @@ pub(crate) enum HealthCheck {
         #[serde(default = "default_threshold")]
         threshold: u32,
         on_failure: FailureAction,
+        /// When true, a rolling update waits for this check to pass before it
+        /// stops the previous deployment. Only a `command` check also becomes
+        /// the container's Docker `HEALTHCHECK`, which a reverse proxy in
+        /// front can use to gate traffic.
         #[serde(default = "default_readiness")]
         readiness: bool,
+        /// How long the check must stay green before a rolling update stops
+        /// the previous deployment, e.g. `"10s"`. Only with `readiness`; the
+        /// server's own window when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_healthy_time: Option<String>,
+        /// Grace period before the check's failures count, for an
+        /// application that takes a while to start, e.g. `"30s"`. The rollout
+        /// deadline starts after it, and a Docker `HEALTHCHECK` gets it as its
+        /// `start_period`. Only with `readiness`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_period: Option<String>,
     },
@@ -71,16 +73,27 @@ pub(crate) enum HealthCheck {
         #[serde(default = "default_threshold")]
         threshold: u32,
         on_failure: FailureAction,
+        /// When true, a rolling update waits for this check to pass before it
+        /// stops the previous deployment. Only a `command` check also becomes
+        /// the container's Docker `HEALTHCHECK`, which a reverse proxy in
+        /// front can use to gate traffic.
         #[serde(default = "default_readiness")]
         readiness: bool,
+        /// How long the check must stay green before a rolling update stops
+        /// the previous deployment, e.g. `"10s"`. Only with `readiness`; the
+        /// server's own window when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_healthy_time: Option<String>,
+        /// Grace period before the check's failures count, for an
+        /// application that takes a while to start, e.g. `"30s"`. The rollout
+        /// deadline starts after it, and a Docker `HEALTHCHECK` gets it as its
+        /// `start_period`. Only with `readiness`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_period: Option<String>,
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum FailureAction {
     Restart,
@@ -88,7 +101,7 @@ pub(crate) enum FailureAction {
     Alert,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct HealthCheckResult {
     pub(crate) id: String,
     pub(crate) deployment_id: String,
@@ -108,7 +121,7 @@ pub(crate) struct HealthCheckResult {
     pub(crate) finished_at: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum HealthCheckStatus {
     Success,

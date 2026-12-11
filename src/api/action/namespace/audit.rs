@@ -18,6 +18,19 @@ pub(crate) struct AuditQuery {
 /// trail is keyed by name, not by a namespace row, so it stays readable even
 /// after the namespace itself is gone within the retention window).
 // Scope (`namespaces:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/namespaces/{id}/audit",
+    operation_id = "listNamespaceAudit",
+    tag = "namespaces",
+    params(
+        ("id" = String, Path, description = "Namespace name"),
+        ("limit" = Option<u32>, Query),
+    ),
+    responses(
+        (status = 200, description = "Most recent first", body = Vec<crate::api::dto::audit::AuditOutput>),
+    ),
+)]
 pub(crate) async fn audit(
     Path(name): Path<String>,
     Query(params): Query<AuditQuery>,

@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct TokenInput {
     #[validate(
         length(
@@ -31,7 +31,8 @@ pub(crate) struct TokenInput {
         )
     )]
     name: String,
-    /// `verb:resource` slugs; validated against the known set in the handler.
+    // Validated against the known set in the handler.
+    /// `verb:resource` slugs, such as `deployments:read`.
     scopes: Vec<String>,
     /// Namespaces this token is scoped to. Absent or empty = all namespaces.
     #[serde(default)]
@@ -43,6 +44,16 @@ pub(crate) struct TokenInput {
     expire_at: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/tokens",
+    operation_id = "createToken",
+    tag = "tokens",
+    request_body = crate::api::action::token::create::TokenInput,
+    responses(
+        (status = 201, description = "The token, with its secret shown once", body = crate::api::action::token::TokenCreated),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

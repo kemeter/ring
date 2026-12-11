@@ -7,6 +7,19 @@ use crate::api::server::{Db, RuntimeMap};
 use crate::models::deployments;
 use axum::http::StatusCode;
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}",
+    operation_id = "getDeployment",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+    ),
+    responses(
+        (status = 200, description = "The deployment, with its instances", body = crate::api::dto::deployment::DeploymentOutput),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     auth: Auth,

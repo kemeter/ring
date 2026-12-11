@@ -7,7 +7,7 @@ use uuid::Uuid;
 pub(crate) const MAX_ATTEMPTS: i64 = 8;
 
 /// A queued outbound event awaiting (or having completed) delivery.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub(crate) struct QueuedEvent {
     pub(crate) id: String,
     pub(crate) kind: String,

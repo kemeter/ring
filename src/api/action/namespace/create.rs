@@ -17,7 +17,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 use validator::Validate;
 
-#[derive(Deserialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct NamespaceInput {
     #[validate(
         length(
@@ -35,6 +35,17 @@ pub(crate) struct NamespaceInput {
     name: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/namespaces",
+    operation_id = "createNamespace",
+    tag = "namespaces",
+    request_body = crate::api::action::namespace::create::NamespaceInput,
+    responses(
+        (status = 201, description = "The namespace", body = crate::api::dto::namespace::NamespaceOutput),
+        (status = 409, description = "The namespace exists"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     State(configuration): State<std::sync::Arc<crate::config::config::Config>>,

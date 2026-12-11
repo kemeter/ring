@@ -23,6 +23,19 @@ const MAX_LIMIT: i64 = 200;
 /// Recent events offered to this webhook, newest first. Returns 404 if the
 /// webhook id is unknown, 200 with an empty list if it exists but no event has
 /// matched yet (including for revoked webhooks: inspect is also an audit aid).
+#[utoipa::path(
+    get,
+    path = "/webhooks/{id}/events",
+    operation_id = "listWebhookEvents",
+    tag = "webhooks",
+    params(
+        ("id" = String, Path, description = "Webhook id"),
+    ),
+    responses(
+        (status = 200, description = "Events waiting for delivery", body = Vec<crate::models::event_queue::QueuedEvent>),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn events(
     State(pool): State<Db>,
     Path(id): Path<String>,

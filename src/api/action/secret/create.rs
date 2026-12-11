@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct SecretInput {
     #[validate(
         length(
@@ -59,7 +59,8 @@ pub(crate) struct SecretInput {
     value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = SecretCreated)]
 struct SecretOutput {
     id: String,
     created_at: String,
@@ -67,6 +68,17 @@ struct SecretOutput {
     name: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/secrets",
+    operation_id = "createSecret",
+    tag = "secrets",
+    request_body = crate::api::action::secret::create::SecretInput,
+    responses(
+        (status = 201, description = "The secret, without its value", body = crate::api::action::secret::create::SecretOutput),
+        (status = 409, description = "A secret of that name exists in the namespace"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

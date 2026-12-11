@@ -2,7 +2,7 @@ use crate::models::health_check::{HealthCheckResult, HealthCheckStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-#[derive(Serialize, Deserialize, Debug, Clone, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, Debug, Clone, sqlx::FromRow, utoipa::ToSchema)]
 pub(crate) struct HealthCheckResultRecord {
     pub(crate) id: String,
     pub(crate) deployment_id: String,

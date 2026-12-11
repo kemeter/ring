@@ -26,6 +26,21 @@ fn default_limit() -> u32 {
 #[cfg(test)]
 type EventsResponse = Vec<deployment_event::DeploymentEvent>;
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}/events",
+    operation_id = "listDeploymentEvents",
+    tag = "deployments",
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+        ("level" = Option<String>, Query, description = "`info`, `warning` or `error`"),
+        ("limit" = Option<u32>, Query, description = "Default 50"),
+    ),
+    responses(
+        (status = 200, description = "Most recent first", body = Vec<crate::models::deployment_event::DeploymentEvent>),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub async fn get_deployment_events(
     Path(deployment_id): Path<String>,
     Query(params): Query<EventsQuery>,

@@ -23,7 +23,7 @@ use validator::Validate;
 /// driver; `directory` is the Cloud Hypervisor virtiofs directory backend.
 const ALLOWED_BACKENDS: &[&str] = &["local", "directory"];
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct VolumeInput {
     #[validate(
         length(
@@ -63,7 +63,8 @@ pub(crate) struct VolumeInput {
     labels: HashMap<String, String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = VolumeCreated)]
 struct VolumeOutput {
     id: String,
     created_at: String,
@@ -72,6 +73,17 @@ struct VolumeOutput {
     backend_type: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/volumes",
+    operation_id = "createVolume",
+    tag = "volumes",
+    request_body = crate::api::action::volume::create::VolumeInput,
+    responses(
+        (status = 201, description = "The volume", body = crate::api::action::volume::create::VolumeOutput),
+        (status = 409, description = "A volume of that name exists in the namespace"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

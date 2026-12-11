@@ -17,6 +17,20 @@ use validator::Validate;
 
 // Same as `create`: the error is an axum `Response` and is large by nature.
 #[allow(clippy::result_large_err)]
+#[utoipa::path(
+    put,
+    path = "/users/{id}",
+    operation_id = "updateUser",
+    tag = "users",
+    params(
+        ("id" = String, Path, description = "User id"),
+    ),
+    request_body = crate::api::action::user::create::UserInput,
+    responses(
+        (status = 200, description = "Updated"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn update(
     State(pool): State<Db>,
     Path(id): Path<String>,
@@ -228,7 +242,7 @@ pub(crate) async fn update(
     Ok(StatusCode::OK.into_response())
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct UserInput {
     #[validate(
         length(

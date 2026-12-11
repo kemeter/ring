@@ -7,6 +7,15 @@ use crate::api::server::Db;
 use crate::models::namespace as NamespaceModel;
 
 // Scope (`namespaces:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/namespaces",
+    operation_id = "listNamespaces",
+    tag = "namespaces",
+    responses(
+        (status = 200, description = "The namespaces", body = Vec<crate::api::dto::namespace::NamespaceOutput>),
+    ),
+)]
 pub(crate) async fn list(
     State(pool): State<Db>,
     State(configuration): State<std::sync::Arc<crate::config::config::Config>>,

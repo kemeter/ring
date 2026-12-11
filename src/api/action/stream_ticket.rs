@@ -14,12 +14,12 @@ use crate::api::auth::{Auth, require_namespace, require_scope};
 use crate::api::server::{Db, TicketStoreState};
 use crate::models::deployments;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub(crate) struct StreamTicketInput {
     pub(crate) scope: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct StreamTicketOutput {
     pub(crate) ticket: String,
     pub(crate) expires_in: u64,
@@ -34,6 +34,17 @@ pub(crate) struct StreamTicketOutput {
 /// (`deployments:read` for logs, `deployments:exec` for a shell) and the
 /// namespace of the deployment it opens. A caller can therefore never get
 /// more out of a ticket than out of its own token.
+#[utoipa::path(
+    post,
+    path = "/auth/stream-ticket",
+    operation_id = "createStreamTicket",
+    tag = "auth",
+    request_body = crate::api::action::stream_ticket::StreamTicketInput,
+    responses(
+        (status = 200, description = "A short-lived ticket for one stream", body = crate::api::action::stream_ticket::StreamTicketOutput),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn stream_ticket(
     auth: Auth,
     State(pool): State<Db>,

@@ -7,6 +7,19 @@ use crate::api::server::Db;
 use crate::models::config;
 use axum::http::StatusCode;
 
+#[utoipa::path(
+    get,
+    path = "/configs/{id}",
+    operation_id = "getConfig",
+    tag = "configs",
+    params(
+        ("id" = String, Path, description = "Config id"),
+    ),
+    responses(
+        (status = 200, description = "The config", body = crate::api::dto::config::ConfigOutput),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn get(
     Path(id): Path<String>,
     auth: Auth,

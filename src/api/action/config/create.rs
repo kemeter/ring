@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Validate)]
+#[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct ConfigInput {
     #[validate(
         length(
@@ -66,6 +66,17 @@ pub(crate) struct ConfigInput {
     labels: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/configs",
+    operation_id = "createConfig",
+    tag = "configs",
+    request_body = crate::api::action::config::create::ConfigInput,
+    responses(
+        (status = 201, description = "The config", body = crate::api::dto::config::ConfigOutput),
+        (status = 409, description = "A config of that name exists in the namespace"),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

@@ -8,6 +8,15 @@ use crate::api::server::Db;
 use crate::models::users as users_model;
 
 // Scope (`users:read`) is enforced centrally by the auth middleware.
+#[utoipa::path(
+    get,
+    path = "/users",
+    operation_id = "listUsers",
+    tag = "users",
+    responses(
+        (status = 200, description = "The users", body = Vec<crate::api::dto::user::UserOutput>),
+    ),
+)]
 pub(crate) async fn list(State(pool): State<Db>) -> Response {
     let mut users: Vec<UserOutput> = Vec::new();
 

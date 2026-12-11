@@ -1,7 +1,7 @@
 use crate::models::audit_log::AuditEntry;
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct AuditOutput {
     pub id: String,
     pub timestamp: String,

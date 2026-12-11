@@ -51,6 +51,19 @@ where
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/configs",
+    operation_id = "listConfigs",
+    tag = "configs",
+    params(
+        ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
+        ("name" = Option<Vec<String>>, Query, description = "Only these names. Repeat it, or use `name[]`"),
+    ),
+    responses(
+        (status = 200, description = "The configs", body = Vec<crate::api::dto::config::ConfigOutput>),
+    ),
+)]
 pub(crate) async fn list(
     query_parameters: QueryParameters,
     State(pool): State<Db>,

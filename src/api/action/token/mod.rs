@@ -6,13 +6,6 @@ pub(crate) mod rotate;
 pub(crate) mod update;
 pub(crate) mod validation;
 
-pub(crate) use create::create;
-pub(crate) use get::get;
-pub(crate) use list::list;
-pub(crate) use revoke::revoke;
-pub(crate) use rotate::rotate;
-pub(crate) use update::update;
-
 use crate::api::server::Db;
 use crate::api::validation::problem_response;
 use crate::models::token::{self, Token};
@@ -54,7 +47,8 @@ pub(crate) async fn find_owned(pool: &Db, id: &str, user_id: &str) -> Result<Tok
 /// rotate. The clear value lives only in [`TokenCreated`]. `Deserialize` is
 /// derived so the CLI (`ring token list`) reuses this exact wire shape instead
 /// of maintaining a parallel struct that could silently drift.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(description = "A token, without its secret.")]
 pub(crate) struct TokenView {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -87,7 +81,8 @@ impl From<Token> for TokenView {
 /// clear `ring_pat_…` value is shown. Shared by both endpoints so their wire
 /// shape (documented as identical) can never drift apart. Every other endpoint
 /// returns [`TokenView`] without the secret.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(description = "A token with its secret, shown only when it is created or rotated.")]
 pub(crate) struct TokenCreated {
     pub(crate) id: String,
     pub(crate) name: String,

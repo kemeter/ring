@@ -1,0 +1,6112 @@
+{
+  "components": {
+    "schemas": {
+      "AuditOutput": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_name": {
+            "type": "string"
+          },
+          "target_type": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "timestamp",
+          "action",
+          "target_type",
+          "target_name"
+        ],
+        "type": "object"
+      },
+      "Autoscale": {
+        "additionalProperties": false,
+        "description": "Horizontal autoscaling policy for a deployment.\n\nOnly CPU for now. Memory is deliberately left out: long-running runtimes\n(JVM, Node) commonly hold on to memory they no longer use, so a memory-based\nrule scales up and never back down, and `memory_limit_bytes` is 0 when no\nlimit is configured, which makes a percentage meaningless. Adding\n`target_memory` later is a backward-compatible addition to this struct.",
+        "properties": {
+          "max": {
+            "description": "Never scale above this. The ceiling matters on a single node, where\ninstances share one machine's CPU.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min": {
+            "description": "Never scale below this. Must be >= 1: scaling to zero is a different\nfeature (it needs a wake-up path, which Ring has no way to trigger).",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_cpu": {
+            "description": "Average CPU percentage across the deployment's instances that the\nautoscaler aims to hold, e.g. 70.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "min",
+          "max",
+          "target_cpu"
+        ],
+        "type": "object"
+      },
+      "CloudInitConfig": {
+        "additionalProperties": false,
+        "description": "`config.cloud_init` of a VM deployment.",
+        "properties": {
+          "hostname": {
+            "description": "The guest's hostname. Defaults to the instance id.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssh_authorized_keys": {
+            "description": "Public keys allowed to log in as the image's default user (`ubuntu`,\n`debian`, ...).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "user_data": {
+            "description": "A `#cloud-config` document merged after the one Ring generates: it can\nadd list entries and keys Ring does not set, not override Ring's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "users": {
+            "description": "Users to create, next to the image's default user.",
+            "items": {
+              "$ref": "#/components/schemas/CloudInitUser"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "CloudInitUser": {
+        "additionalProperties": false,
+        "description": "A user cloud-init creates in the guest. Its password is locked: it logs in\nwith its SSH keys.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "ssh_authorized_keys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sudo": {
+            "description": "Passwordless sudo.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "ConfigInput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "labels": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "namespace",
+          "name",
+          "data"
+        ],
+        "type": "object"
+      },
+      "ConfigOutput": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "data": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name",
+          "data",
+          "labels"
+        ],
+        "type": "object"
+      },
+      "CreateDisk": {
+        "additionalProperties": false,
+        "properties": {
+          "base_image": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size_bytes"
+        ],
+        "type": "object"
+      },
+      "DeploymentConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "cloud_init": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CloudInitConfig",
+                "description": "VM runtimes only: what cloud-init sets up in the guest besides the\nenvironment, mounts and network Ring configures (hostname, users, SSH\nkeys, a cloud-config of the user's own)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment_units": {
+            "description": "VM runtimes only: the systemd services of the guest that get the\ndeployment's environment, secrets included, e.g. `[\"app.service\"]`.\nOther services get none of it, so an unprivileged daemon of the image\ndoes not read the secrets from its own environment.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "image_pull_policy": {
+            "type": "string"
+          },
+          "image_pull_secret": {
+            "description": "Name of a `Secret` of the same namespace holding registry credentials\nas a Docker `config.json` (`dockerconfigjson`). Ring reads it when it\npulls the image, so the credentials never appear in the manifest or the\nAPI. Excludes inline credentials and `use_host_auth`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "password": {
+            "description": "Write-only: stored to pull the image, never returned.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true
+          },
+          "persistent_disk": {
+            "description": "VM runtimes only: boot on `image` itself instead of a private copy, and\nkeep it when the instance goes, so the guest's writes survive a stop, a\ncrash or a redeploy. One instance at a time can use the disk. Omitted\nfrom responses when `false`.",
+            "type": "boolean"
+          },
+          "restart_interval": {
+            "description": "Age after which Ring replaces an instance, one at a time, e.g. `\"24h\"`.\nFor processes that leak without ever failing a health check. Absent,\ninstances run until they stop on their own.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stop_timeout": {
+            "description": "Seconds an instance is given to exit after the stop signal before it is\nkilled. Absent leaves the runtime's default (10s), which a database\nflushing to disk can exceed: killed mid-shutdown, it restarts on a data\ndirectory that was not closed cleanly.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "use_host_auth": {
+            "description": "Resolve registry credentials from the host's Docker config\n(`~/.docker/config.json`) instead of inline `server`, `username` and\n`password`. The server must also allow it with `use_host_registry_auth`.\nOmitted from responses when `false`.",
+            "type": "boolean"
+          },
+          "user": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "DeploymentEvent": {
+        "properties": {
+          "component": {
+            "type": "string"
+          },
+          "deployment_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timestamp": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deployment_id",
+          "timestamp",
+          "level",
+          "message",
+          "component"
+        ],
+        "type": "object"
+      },
+      "DeploymentInput": {
+        "additionalProperties": false,
+        "properties": {
+          "autoscale": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Autoscale"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "config": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "environment": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/EnvValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "health_checks": {
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "image": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DeploymentKind"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "network": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NetworkConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ports": {
+            "items": {
+              "$ref": "#/components/schemas/DeploymentPort"
+            },
+            "type": "array"
+          },
+          "replicas": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resources": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Resource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restart": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RestartSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "volumes": {
+            "items": {
+              "$ref": "#/components/schemas/Volume"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "runtime",
+          "namespace",
+          "image"
+        ],
+        "type": "object"
+      },
+      "DeploymentInstance": {
+        "description": "One running instance of a deployment. `address` is the routable guest IP\n(present for VM runtimes and Docker containers that joined a network);\n`None` when the instance has no reachable address (e.g. no published ports).",
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "DeploymentKind": {
+        "enum": [
+          "worker",
+          "job"
+        ],
+        "type": "string"
+      },
+      "DeploymentOutput": {
+        "properties": {
+          "autoscale": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Autoscale",
+                "description": "Autoscaling policy, absent when the deployment holds a fixed count."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "config": {
+            "$ref": "#/components/schemas/DeploymentConfig",
+            "description": "`{}` when the deployment has none, never null."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "desired_replicas": {
+            "description": "The count Ring is actually reconciling towards, i.e. what the runtimes\nuse. Absent when the deployment is not autoscaled, in which case\n`replicas` is the target.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "environment": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/EnvValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureOutput",
+                "description": "Why the deployment is backing off or failed; null in any other status."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "health_checks": {
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "image_digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "instances": {
+            "description": "Running instances of this deployment. Each carries its id and — when it\nhas a reachable network — its routable guest address, so consumers\n(service-discovery providers, proxies) can route to a specific instance.\nMirrors the Nomad/Consul \"service instance = address\" model. No display\nname: only Docker has a distinct container name; VM runtimes would just\necho the id, so a name field would carry no extra information.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentInstance"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "network": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NetworkConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_id": {
+            "description": "Set during a rolling update: points to the deployment row this\none supersedes. The previous deployment stays `running` until the\nnew one is healthy, then the scheduler tears it down.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ports": {
+            "items": {
+              "$ref": "#/components/schemas/DeploymentPort"
+            },
+            "type": "array"
+          },
+          "replicas": {
+            "description": "What the manifest declared. On an autoscaled deployment this is the\nstarting count, NOT the number of instances currently targeted — read\n`desired_replicas` for that.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resources": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Resource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restart": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RestartSpec",
+                "description": "The manifest's `restart` block, absent when it has none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restart_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "volumes": {
+            "items": {
+              "$ref": "#/components/schemas/DeploymentVolume"
+            },
+            "type": "array"
+          },
+          "waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FailureOutput",
+                "description": "Why some instances are not running while others serve: the last crash\nor refused start. Null once every instance runs, and while `failure` is\nset."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "updated_at",
+          "status",
+          "restart_count",
+          "name",
+          "runtime",
+          "kind",
+          "namespace",
+          "image",
+          "command",
+          "config",
+          "replicas",
+          "ports",
+          "labels",
+          "instances",
+          "environment",
+          "volumes"
+        ],
+        "type": "object"
+      },
+      "DeploymentPort": {
+        "additionalProperties": false,
+        "properties": {
+          "host_ip": {
+            "description": "Host interface to bind the published port on. Defaults to `0.0.0.0`\n(all interfaces) when omitted, preserving prior behavior. Set to\n`127.0.0.1` to expose the port on loopback only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "$ref": "#/components/schemas/PortProtocol",
+            "description": "Transport protocol (`tcp` by default, or `udp`)."
+          },
+          "published": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "published",
+          "target"
+        ],
+        "type": "object"
+      },
+      "DeploymentStatsOutput": {
+        "properties": {
+          "deployment_id": {
+            "type": "string"
+          },
+          "deployment_name": {
+            "type": "string"
+          },
+          "instance_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instances": {
+            "items": {
+              "$ref": "#/components/schemas/InstanceStatsOutput"
+            },
+            "type": "array"
+          },
+          "total_cpu_usage_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_disk_io": {
+            "$ref": "#/components/schemas/DiskIoStats"
+          },
+          "total_memory": {
+            "$ref": "#/components/schemas/MemoryStats"
+          },
+          "total_network": {
+            "$ref": "#/components/schemas/NetworkStats"
+          },
+          "total_pids": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deployment_id",
+          "deployment_name",
+          "instance_count",
+          "total_cpu_usage_percent",
+          "total_memory",
+          "total_network",
+          "total_disk_io",
+          "total_pids",
+          "instances"
+        ],
+        "type": "object"
+      },
+      "DeploymentVolume": {
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "driver": {
+            "type": "string"
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_change": {
+            "$ref": "#/components/schemas/OnChange"
+          },
+          "permission": {
+            "type": "string"
+          },
+          "reload_signal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReloadSignal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination",
+          "driver",
+          "permission"
+        ],
+        "type": "object"
+      },
+      "Disk": {
+        "properties": {
+          "deployments": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "size_bytes",
+          "deployments"
+        ],
+        "type": "object"
+      },
+      "DiskIoStats": {
+        "properties": {
+          "read_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "write_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "read_bytes",
+          "write_bytes"
+        ],
+        "type": "object"
+      },
+      "Driver": {
+        "enum": [
+          "local",
+          "nfs"
+        ],
+        "type": "string"
+      },
+      "EnvValue": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "secretRef": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "secretRef"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ErrorMessage": {
+        "description": "The body of the errors that are not RFC 7807 problems: the auth layer's\n`401` and `403`, and a few handlers'.",
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "FailureAction": {
+        "enum": [
+          "restart",
+          "stop",
+          "alert"
+        ],
+        "type": "string"
+      },
+      "FailureOutput": {
+        "description": "Why a deployment is backing off or failed: a stable `reason` to branch on\nand a human-readable `message`.",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "HealthCheck": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "interval": {
+                "type": "string"
+              },
+              "min_healthy_time": {
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on_failure": {
+                "$ref": "#/components/schemas/FailureAction"
+              },
+              "port": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readiness": {
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
+                "type": "boolean"
+              },
+              "start_period": {
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threshold": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "tcp"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "port",
+              "interval",
+              "timeout",
+              "on_failure",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "interval": {
+                "type": "string"
+              },
+              "min_healthy_time": {
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on_failure": {
+                "$ref": "#/components/schemas/FailureAction"
+              },
+              "readiness": {
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
+                "type": "boolean"
+              },
+              "start_period": {
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threshold": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "http"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url",
+              "interval",
+              "timeout",
+              "on_failure",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "interval": {
+                "type": "string"
+              },
+              "min_healthy_time": {
+                "description": "How long the check must stay green before a rolling update stops\nthe previous deployment, e.g. `\"10s\"`. Only with `readiness`; the\nserver's own window when absent.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on_failure": {
+                "$ref": "#/components/schemas/FailureAction"
+              },
+              "readiness": {
+                "description": "When true, a rolling update waits for this check to pass before it\nstops the previous deployment. Only a `command` check also becomes\nthe container's Docker `HEALTHCHECK`, which a reverse proxy in\nfront can use to gate traffic.",
+                "type": "boolean"
+              },
+              "start_period": {
+                "description": "Grace period before the check's failures count, for an\napplication that takes a while to start, e.g. `\"30s\"`. The rollout\ndeadline starts after it, and a Docker `HEALTHCHECK` gets it as its\n`start_period`. Only with `readiness`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threshold": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "timeout": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "command"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "command",
+              "interval",
+              "timeout",
+              "on_failure",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "HealthCheckResultRecord": {
+        "properties": {
+          "check_index": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "check_type": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "deployment_id": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "instance_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deployment_id",
+          "check_type",
+          "status",
+          "created_at",
+          "started_at",
+          "finished_at"
+        ],
+        "type": "object"
+      },
+      "Healthz": {
+        "properties": {
+          "runtimes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Each registered runtime: `UP`, or `DOWN` while it is reconnected.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "state": {
+            "description": "`UP`, or `DEGRADED` while a runtime that was unreachable at startup\nstill waits for its daemon.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "runtimes"
+        ],
+        "type": "object"
+      },
+      "InstanceStatsOutput": {
+        "properties": {
+          "cpu_usage_percent": {
+            "format": "double",
+            "type": "number"
+          },
+          "disk_io": {
+            "$ref": "#/components/schemas/DiskIoStats"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "instance_name": {
+            "type": "string"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/MemoryStats"
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkStats"
+          },
+          "pids": {
+            "$ref": "#/components/schemas/PidStats"
+          },
+          "restart_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance_id",
+          "instance_name",
+          "cpu_usage_percent",
+          "memory",
+          "network",
+          "disk_io",
+          "pids",
+          "restart_count"
+        ],
+        "type": "object"
+      },
+      "Log": {
+        "properties": {
+          "instance": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "instance",
+          "message",
+          "level"
+        ],
+        "type": "object"
+      },
+      "LoginInput": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
+      "LoginOutput": {
+        "description": "A new session token, shown once.",
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "MemoryStats": {
+        "properties": {
+          "limit_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "usage_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "usage_percent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "usage_bytes",
+          "limit_bytes",
+          "usage_percent"
+        ],
+        "type": "object"
+      },
+      "NamespaceInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NamespaceOutput": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "security_level": {
+            "$ref": "#/components/schemas/SecurityLevel",
+            "description": "The level its deployments are held to: its own, else the server's\ndefault."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "name",
+          "security_level"
+        ],
+        "type": "object"
+      },
+      "NamespaceUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "security_level": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecurityLevel",
+                "description": "`privileged`, `baseline` or `restricted`; `null` resets it to the\nserver's default."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "security_level"
+        ],
+        "type": "object"
+      },
+      "NetworkConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/NetworkMode"
+          }
+        },
+        "type": "object"
+      },
+      "NetworkMode": {
+        "enum": [
+          "bridge",
+          "host"
+        ],
+        "type": "string"
+      },
+      "NetworkStats": {
+        "properties": {
+          "rx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tx_packets": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rx_bytes",
+          "tx_bytes",
+          "rx_packets",
+          "tx_packets"
+        ],
+        "type": "object"
+      },
+      "NodeInfo": {
+        "description": "The host this Ring server runs on.",
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "cpu_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "load_average": {
+            "description": "1, 5 and 15 minute load averages.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "memory_available": {
+            "description": "GiB.",
+            "format": "double",
+            "type": "number"
+          },
+          "memory_total": {
+            "description": "GiB.",
+            "format": "double",
+            "type": "number"
+          },
+          "os": {
+            "type": "string"
+          },
+          "uptime": {
+            "description": "Time since boot, e.g. `\"3600s\"`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "hostname",
+          "os",
+          "arch",
+          "uptime",
+          "cpu_count",
+          "memory_total",
+          "memory_available",
+          "load_average"
+        ],
+        "type": "object"
+      },
+      "OnChange": {
+        "description": "What happens to the running instances when a config they mount changes.",
+        "enum": [
+          "none",
+          "live",
+          "rollout"
+        ],
+        "type": "string"
+      },
+      "Permission": {
+        "enum": [
+          "ro",
+          "rw"
+        ],
+        "type": "string"
+      },
+      "PidStats": {
+        "properties": {
+          "current": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "current",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "PortProtocol": {
+        "description": "Transport protocol for a published port. TCP is the default, preserving the\nshape of manifests written before UDP forwarding existed.",
+        "enum": [
+          "tcp",
+          "udp"
+        ],
+        "type": "string"
+      },
+      "Problem": {
+        "description": "An RFC 7807 problem.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "example": "about:blank",
+            "type": "string"
+          },
+          "violations": {
+            "description": "One entry per invalid field on a `422`, empty otherwise.",
+            "items": {
+              "$ref": "#/components/schemas/Violation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "violations"
+        ],
+        "type": "object"
+      },
+      "QueuedEvent": {
+        "description": "A queued outbound event awaiting (or having completed) delivery.",
+        "properties": {
+          "attempts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_attempt_at": {
+            "type": "string"
+          },
+          "payload": {
+            "description": "JSON string of the event payload (parsed by the worker before sending).",
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "payload",
+          "status",
+          "attempts",
+          "next_attempt_at",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ReloadSignal": {
+        "description": "Signal sent to an instance's main process after its config was rewritten\nlive, for applications that reload on a signal rather than by watching the\nfile. Limited to the signals applications use for that purpose: a\nterminating signal here would turn a config edit into an outage.",
+        "enum": [
+          "SIGHUP",
+          "SIGUSR1",
+          "SIGUSR2"
+        ],
+        "type": "string"
+      },
+      "ResizeDisk": {
+        "additionalProperties": false,
+        "properties": {
+          "size_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "size_bytes"
+        ],
+        "type": "object"
+      },
+      "Resource": {
+        "additionalProperties": false,
+        "properties": {
+          "limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requests": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ResourceSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "cpu": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "memory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RestartSpec": {
+        "additionalProperties": false,
+        "description": "The `restart` block of a manifest: how this deployment is restarted, key by\nkey over the server's `[server.restart]`. Durations take `s`, `m`, `h` and\n`d` units, like the server section.",
+        "properties": {
+          "backoff_limit": {
+            "description": "Jobs only: how many times a run that exited non-zero is run again.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "base": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cap": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_attempts": {
+            "description": "Workers only, read when `on_exhaustion` is `\"fail\"`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "on_exhaustion": {
+            "description": "Workers only: `\"backoff\"` or `\"fail\"`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stable_after": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SecretCreated": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name"
+        ],
+        "type": "object"
+      },
+      "SecretInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "namespace",
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "SecretListItem": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name"
+        ],
+        "type": "object"
+      },
+      "SecretOutput": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name"
+        ],
+        "type": "object"
+      },
+      "SecurityLevel": {
+        "enum": [
+          "privileged",
+          "baseline",
+          "restricted"
+        ],
+        "type": "string"
+      },
+      "StreamTicketInput": {
+        "additionalProperties": false,
+        "properties": {
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "type": "object"
+      },
+      "StreamTicketOutput": {
+        "properties": {
+          "expires_in": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "type": "object"
+      },
+      "TokenCreated": {
+        "description": "A token with its secret, shown only when it is created or rotated.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expire_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespaces": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "token": {
+            "description": "The clear `ring_pat_…` value. Not stored server-side; copy it now.",
+            "type": "string"
+          },
+          "token_prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "token",
+          "token_prefix",
+          "scopes",
+          "namespaces",
+          "created_at",
+          "message"
+        ],
+        "type": "object"
+      },
+      "TokenInput": {
+        "additionalProperties": false,
+        "properties": {
+          "expire_at": {
+            "description": "Optional RFC 3339 expiry. The CLI converts a human duration (e.g. 90d)\ninto an absolute timestamp before sending, so the API only validates\nthe format here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespaces": {
+            "description": "Namespaces this token is scoped to. Absent or empty = all namespaces.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "scopes": {
+            "description": "`verb:resource` slugs, such as `deployments:read`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "TokenUpdateInput": {
+        "additionalProperties": false,
+        "properties": {
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "TokenView": {
+        "description": "A token, without its secret.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expire_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespaces": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "token_prefix": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "token_prefix",
+          "scopes",
+          "namespaces",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "UpdateConfigRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "type": "string"
+          },
+          "labels": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "data"
+        ],
+        "type": "object"
+      },
+      "UserConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "group": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "privileged": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UserInput": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
+      "UserOutput": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "login_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "created_at",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Violation": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "property_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "property_path",
+          "message",
+          "code"
+        ],
+        "type": "object"
+      },
+      "Volume": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "driver": {
+            "$ref": "#/components/schemas/Driver"
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_change": {
+            "$ref": "#/components/schemas/OnChange"
+          },
+          "permission": {
+            "$ref": "#/components/schemas/Permission"
+          },
+          "reload_signal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReloadSignal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/VolumeType"
+          }
+        },
+        "required": [
+          "type",
+          "destination",
+          "driver",
+          "permission"
+        ],
+        "type": "object"
+      },
+      "VolumeCreated": {
+        "properties": {
+          "backend_type": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name",
+          "backend_type"
+        ],
+        "type": "object"
+      },
+      "VolumeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "backend_type": {
+            "description": "Storage backend. Defaults to `local` when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "size": {
+            "description": "Optional size hint in bytes. Not enforced as a quota today.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "name"
+        ],
+        "type": "object"
+      },
+      "VolumeListItem": {
+        "properties": {
+          "backend_type": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "host_path": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name",
+          "backend_type",
+          "host_path",
+          "labels"
+        ],
+        "type": "object"
+      },
+      "VolumeOutput": {
+        "properties": {
+          "backend_type": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "host_path": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "created_at",
+          "namespace",
+          "name",
+          "backend_type",
+          "host_path",
+          "labels"
+        ],
+        "type": "object"
+      },
+      "VolumeType": {
+        "enum": [
+          "bind",
+          "config",
+          "volume",
+          "secret"
+        ],
+        "type": "string"
+      },
+      "WebhookCreated": {
+        "description": "Returned only by create: the secret is shown once here and never again.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "events",
+          "created_at",
+          "message"
+        ],
+        "type": "object"
+      },
+      "WebhookInput": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "description": "Event kinds to subscribe to. Omitted or empty = all kinds.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "secret": {
+            "description": "Optional HMAC secret. When omitted, Ring generates one and returns it\nonce in the response.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "WebhookView": {
+        "description": "Secret-free projection of a webhook for list responses.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "events": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url",
+          "events",
+          "created_at"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "description": "A login session token or a personal access token, as `Authorization: Bearer <token>`.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "ticket": {
+        "description": "A stream ticket from `POST /auth/stream-ticket`, for a client that cannot set a header on an EventSource or a WebSocket.",
+        "in": "query",
+        "name": "ticket",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Ring's HTTP API. Every error that is not listed with a body may answer one of its own, or none.",
+    "license": {
+      "name": "MIT"
+    },
+    "title": "Ring"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/auth/stream-ticket": {
+      "post": {
+        "description": "A ticket skips the scope gate when it is presented (see\n`auth::auth_middleware`), so it is authorised here, once, as if the caller\nhad made the request itself: the scope the stream needs\n(`deployments:read` for logs, `deployments:exec` for a shell) and the\nnamespace of the deployment it opens. A caller can therefore never get\nmore out of a ticket than out of its own token.",
+        "operationId": "createStreamTicket",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StreamTicketInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamTicketOutput"
+                }
+              }
+            },
+            "description": "A short-lived ticket for one stream"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "summary": "Mints a single-use ticket bound to `scope` for the calling user.\nThe ticket is valid for 30 seconds and is consumed on first use.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/configs": {
+      "get": {
+        "operationId": "listConfigs",
+        "parameters": [
+          {
+            "description": "Only these namespaces. Repeat it, or use `namespace[]`",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "Only these names. Repeat it, or use `name[]`",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ConfigOutput"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The configs"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "configs"
+        ]
+      },
+      "post": {
+        "operationId": "createConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigOutput"
+                }
+              }
+            },
+            "description": "The config"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "A config of that name exists in the namespace"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "configs"
+        ]
+      }
+    },
+    "/configs/{id}": {
+      "delete": {
+        "operationId": "deleteConfig",
+        "parameters": [
+          {
+            "description": "Config id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "configs"
+        ]
+      },
+      "get": {
+        "operationId": "getConfig",
+        "parameters": [
+          {
+            "description": "Config id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigOutput"
+                }
+              }
+            },
+            "description": "The config"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "configs"
+        ]
+      },
+      "put": {
+        "operationId": "updateConfig",
+        "parameters": [
+          {
+            "description": "Config id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated deployments whose `on_change` is skipped, because the caller redeploys them",
+            "in": "query",
+            "name": "skip_deployments",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConfigRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigOutput"
+                }
+              }
+            },
+            "description": "The config"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `configs:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "configs"
+        ]
+      }
+    },
+    "/deployments": {
+      "get": {
+        "operationId": "listDeployments",
+        "parameters": [
+          {
+            "description": "Only these namespaces. Repeat it, or use `namespace[]`",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "Only these statuses",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "Only these failure reasons",
+            "in": "query",
+            "name": "reason",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "`worker` or `job`",
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "`key=value`; a deployment must carry every one",
+            "in": "query",
+            "name": "label",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "description": "Fill `instances` from the runtimes",
+            "in": "query",
+            "name": "instances",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeploymentOutput"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The deployments"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      },
+      "post": {
+        "operationId": "createDeployment",
+        "parameters": [
+          {
+            "description": "Replace a running deployment of the same name even when nothing changed",
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeploymentInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentOutput"
+                }
+              }
+            },
+            "description": "The deployment, pending"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "A deployment of that name exists in the namespace"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          },
+          "503": {
+            "description": "The runtime is not available on this node"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}": {
+      "delete": {
+        "operationId": "deleteDeployment",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The deployment is being deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      },
+      "get": {
+        "operationId": "getDeployment",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentOutput"
+                }
+              }
+            },
+            "description": "The deployment, with its instances"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}/events": {
+      "get": {
+        "operationId": "listDeploymentEvents",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`info`, `warning` or `error`",
+            "in": "query",
+            "name": "level",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Default 50",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeploymentEvent"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Most recent first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}/exec": {
+      "get": {
+        "operationId": "execInDeployment",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "argv, one value per argument",
+            "in": "query",
+            "name": "command",
+            "required": true,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tty",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cols",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "rows",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Instance to enter; the first running one by default",
+            "in": "query",
+            "name": "container",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to a WebSocket attached to the command"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "No command, or a nonsensical terminal size"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:exec` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Exec is disabled (with this body), or the runtime does not support it (with none)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Too many concurrent exec sessions"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "ticket": []
+          }
+        ],
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}/health-checks": {
+      "get": {
+        "operationId": "listDeploymentHealthChecks",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the latest result of each check",
+            "in": "query",
+            "name": "latest",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/HealthCheckResultRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Most recent first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}/logs": {
+      "get": {
+        "operationId": "getDeploymentLogs",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Last lines per instance",
+            "in": "query",
+            "name": "tail",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A duration such as `10m`",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "One instance only",
+            "in": "query",
+            "name": "container",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Stream new lines as server-sent events",
+            "in": "query",
+            "name": "follow",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Log"
+                  },
+                  "type": "array"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The log lines; with `follow=true`, a stream of server-sent events whose `data` is one `Log` each"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "ticket": []
+          }
+        ],
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/deployments/{id}/metrics": {
+      "get": {
+        "operationId": "getDeploymentMetrics",
+        "parameters": [
+          {
+            "description": "Deployment id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentStatsOutput"
+                }
+              }
+            },
+            "description": "Resource usage of the running instances"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "deployments"
+        ]
+      }
+    },
+    "/disks/{namespace}": {
+      "get": {
+        "operationId": "listDisks",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Disk"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The namespace's disks"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "disks"
+        ]
+      },
+      "post": {
+        "operationId": "createDisk",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDisk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Disk"
+                }
+              }
+            },
+            "description": "The disk"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "A disk of that name exists"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "disks"
+        ]
+      }
+    },
+    "/disks/{namespace}/{name}": {
+      "delete": {
+        "operationId": "deleteDisk",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Disk file name",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A deployment uses the disk"
+          }
+        },
+        "tags": [
+          "disks"
+        ]
+      },
+      "patch": {
+        "operationId": "resizeDisk",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Disk file name",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResizeDisk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Disk"
+                }
+              }
+            },
+            "description": "The disk"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "A running deployment uses the disk"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "disks"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Healthz"
+                }
+              }
+            },
+            "description": "Every enabled runtime is reachable"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Healthz"
+                }
+              }
+            },
+            "description": "A runtime is unreachable"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "summary": "Still `200`: the server is up and reconciling what it can. A `503` would\nhave a supervisor restart Ring, which brings no daemon back.",
+        "tags": [
+          "server"
+        ]
+      }
+    },
+    "/login": {
+      "post": {
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginOutput"
+                }
+              }
+            },
+            "description": "A new session token"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unknown user or wrong password"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/logout": {
+      "post": {
+        "description": "Idempotent and non-revealing: an unknown or already-revoked token still\nreturns 204, so logout never leaks whether a token exists or its state.",
+        "operationId": "logout",
+        "responses": {
+          "204": {
+            "description": "The presented token is revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          }
+        },
+        "summary": "`POST /logout` — revoke the session (or PAT) presented as the Bearer\ncredential. The route is behind the auth middleware, so the caller is\nalready authenticated; we resolve their own token row from the presented\nsecret and revoke that exact row. A caller can therefore only ever revoke\nthe credential they are currently holding — no id, no scope gate beyond\nbeing authenticated.",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus text, or JSON when `Accept: application/json`"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "tags": [
+          "server"
+        ]
+      }
+    },
+    "/namespaces": {
+      "get": {
+        "operationId": "listNamespaces",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamespaceOutput"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The namespaces"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "namespaces"
+        ]
+      },
+      "post": {
+        "operationId": "createNamespace",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NamespaceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamespaceOutput"
+                }
+              }
+            },
+            "description": "The namespace"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "The namespace exists"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "namespaces"
+        ]
+      }
+    },
+    "/namespaces/{id}": {
+      "delete": {
+        "description": "Refuses with 409 if the namespace still holds live deployments, secrets,\nconfigs or volumes: we never cascade-delete an operator's resources.",
+        "operationId": "deleteNamespace",
+        "parameters": [
+          {
+            "description": "Namespace name",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "The namespace still holds resources"
+          }
+        },
+        "summary": "`DELETE /namespaces/{name}` — remove an empty namespace and purge its\naudit trail (retention is namespace-bound by design).",
+        "tags": [
+          "namespaces"
+        ]
+      },
+      "get": {
+        "operationId": "getNamespace",
+        "parameters": [
+          {
+            "description": "Namespace name",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamespaceOutput"
+                }
+              }
+            },
+            "description": "The namespace"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "namespaces"
+        ]
+      },
+      "patch": {
+        "description": "The route requires `admin` (see `scope_for_route`). A level decides whether\na namespace's deployments may reach the host, and with it every other\nnamespace, so a token limited to some namespaces is refused as well: it\ncould otherwise open the host to itself.",
+        "operationId": "updateNamespace",
+        "parameters": [
+          {
+            "description": "Namespace name",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NamespaceUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NamespaceOutput"
+                }
+              }
+            },
+            "description": "The namespace"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "summary": "`PATCH /namespaces/{name}`: set the namespace's security level, or reset it\nto the server's default with `null`.",
+        "tags": [
+          "namespaces"
+        ]
+      }
+    },
+    "/namespaces/{id}/audit": {
+      "get": {
+        "operationId": "listNamespaceAudit",
+        "parameters": [
+          {
+            "description": "Namespace name",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AuditOutput"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Most recent first"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `namespaces:read` scope, or access to the namespace involved"
+          }
+        },
+        "summary": "`GET /namespaces/{name}/audit` — the write-action trail for a namespace,\nmost recent first. Returns an empty list for an unknown namespace (the\ntrail is keyed by name, not by a namespace row, so it stays readable even\nafter the namespace itself is gone within the retention window).",
+        "tags": [
+          "namespaces"
+        ]
+      }
+    },
+    "/node/get": {
+      "get": {
+        "operationId": "getNode",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeInfo"
+                }
+              }
+            },
+            "description": "The host"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "server"
+        ]
+      }
+    },
+    "/secrets": {
+      "get": {
+        "operationId": "listSecrets",
+        "parameters": [
+          {
+            "description": "Only these namespaces. Repeat it, or use `namespace[]`",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SecretListItem"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The secrets, without their values"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "secrets"
+        ]
+      },
+      "post": {
+        "operationId": "createSecret",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretCreated"
+                }
+              }
+            },
+            "description": "The secret, without its value"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "A secret of that name exists in the namespace"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/secrets/{id}": {
+      "delete": {
+        "operationId": "deleteSecret",
+        "parameters": [
+          {
+            "description": "Secret id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Deployments reference the secret; `force=true` deletes it anyway"
+          }
+        },
+        "tags": [
+          "secrets"
+        ]
+      },
+      "get": {
+        "operationId": "getSecret",
+        "parameters": [
+          {
+            "description": "Secret id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretOutput"
+                }
+              }
+            },
+            "description": "The secret, without its value"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `secrets:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TokenView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Your tokens, without their secrets"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          }
+        },
+        "summary": "List the caller's own tokens (never the secret). A user only ever sees the\ntokens they own — same self-scoping as the rest of the user-owned API. The\nroute requires the `admin` scope, enforced centrally by the auth middleware.",
+        "tags": [
+          "tokens"
+        ]
+      },
+      "post": {
+        "operationId": "createToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenCreated"
+                }
+              }
+            },
+            "description": "The token, with its secret shown once"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "tokens"
+        ]
+      }
+    },
+    "/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeToken",
+        "parameters": [
+          {
+            "description": "Token id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "tokens"
+        ]
+      },
+      "get": {
+        "operationId": "getToken",
+        "parameters": [
+          {
+            "description": "Token id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenView"
+                }
+              }
+            },
+            "description": "The token, without its secret"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "tokens"
+        ]
+      },
+      "patch": {
+        "description": "Rotating mints a new value, which every holder then has to be handed again.\nWhen a service only needs one more scope, that is a secret to redistribute\nfor no reason, and a window where the old value is revoked but the new one\nnot yet deployed. Updating keeps the value and replaces the scopes, which go\nthrough the same validation as at creation.",
+        "operationId": "updateToken",
+        "parameters": [
+          {
+            "description": "Token id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenUpdateInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenView"
+                }
+              }
+            },
+            "description": "The token"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "The token is revoked"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "summary": "Change what a token may do without changing the token itself.",
+        "tags": [
+          "tokens"
+        ]
+      }
+    },
+    "/tokens/{id}/rotate": {
+      "post": {
+        "description": "The route requires the `admin` scope (enforced centrally), matching create:\nrotating an existing token mints a fresh clear secret carrying the same\nscopes, so allowing a lesser scope here would be a privilege-escalation path\n(a non-admin token could rotate an `admin` token and obtain a new admin\nsecret). Admin parity closes that.",
+        "operationId": "rotateToken",
+        "parameters": [
+          {
+            "description": "Token id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenCreated"
+                }
+              }
+            },
+            "description": "A new secret, shown once; the old one stops working"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `admin` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "The token is revoked"
+          }
+        },
+        "summary": "Rotation returns the new clear token (shown once), like create — and shares\ncreate's `TokenCreated` response shape so the two never drift.",
+        "tags": [
+          "tokens"
+        ]
+      }
+    },
+    "/users": {
+      "get": {
+        "operationId": "listUsers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UserOutput"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The users"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "users"
+        ]
+      },
+      "post": {
+        "operationId": "createUser",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOutput"
+                }
+              }
+            },
+            "description": "The user"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "The username is taken"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/users/me": {
+      "get": {
+        "operationId": "getCurrentUser",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserOutput"
+                }
+              }
+            },
+            "description": "The caller"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/users/{id}": {
+      "delete": {
+        "operationId": "deleteUser",
+        "parameters": [
+          {
+            "description": "User id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "users"
+        ]
+      },
+      "put": {
+        "operationId": "updateUser",
+        "parameters": [
+          {
+            "description": "User id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `users:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/volumes": {
+      "get": {
+        "operationId": "listVolumes",
+        "parameters": [
+          {
+            "description": "Only these namespaces. Repeat it, or use `namespace[]`",
+            "in": "query",
+            "name": "namespace",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/VolumeListItem"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The volumes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "volumes"
+        ]
+      },
+      "post": {
+        "operationId": "createVolume",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VolumeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeCreated"
+                }
+              }
+            },
+            "description": "The volume"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:write` scope, or access to the namespace involved"
+          },
+          "409": {
+            "description": "A volume of that name exists in the namespace"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "volumes"
+        ]
+      }
+    },
+    "/volumes/{id}": {
+      "delete": {
+        "operationId": "deleteVolume",
+        "parameters": [
+          {
+            "description": "Volume id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "force",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Deployments use the volume; `force=true` deletes it anyway"
+          }
+        },
+        "tags": [
+          "volumes"
+        ]
+      },
+      "get": {
+        "operationId": "getVolume",
+        "parameters": [
+          {
+            "description": "Volume id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeOutput"
+                }
+              }
+            },
+            "description": "The volume"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `volumes:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "volumes"
+        ]
+      }
+    },
+    "/webhooks": {
+      "get": {
+        "operationId": "listWebhooks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WebhookView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The webhooks, without their secrets"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:read` scope, or access to the namespace involved"
+          }
+        },
+        "tags": [
+          "webhooks"
+        ]
+      },
+      "post": {
+        "operationId": "createWebhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookCreated"
+                }
+              }
+            },
+            "description": "The webhook, with its signing secret shown once"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is not JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:write` scope, or access to the namespace involved"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The body is over 2 MiB"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` is not JSON"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A field is missing, invalid or unknown"
+          }
+        },
+        "tags": [
+          "webhooks"
+        ]
+      }
+    },
+    "/webhooks/{id}": {
+      "delete": {
+        "operationId": "deleteWebhook",
+        "parameters": [
+          {
+            "description": "Webhook id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:write` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "tags": [
+          "webhooks"
+        ]
+      }
+    },
+    "/webhooks/{id}/events": {
+      "get": {
+        "description": "Recent events offered to this webhook, newest first. Returns 404 if the\nwebhook id is unknown, 200 with an empty list if it exists but no event has\nmatched yet (including for revoked webhooks: inspect is also an audit aid).",
+        "operationId": "listWebhookEvents",
+        "parameters": [
+          {
+            "description": "Webhook id",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/QueuedEvent"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Events waiting for delivery"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "Missing, invalid or revoked token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            },
+            "description": "The token lacks the `webhooks:read` scope, or access to the namespace involved"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "summary": "GET /webhooks/{id}/events",
+        "tags": [
+          "webhooks"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ]
+}

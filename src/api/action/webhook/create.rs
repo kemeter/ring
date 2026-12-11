@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct WebhookInput {
     url: String,
     /// Event kinds to subscribe to. Omitted or empty = all kinds.
@@ -24,7 +24,7 @@ pub(crate) struct WebhookInput {
 }
 
 /// Returned only by create: the secret is shown once here and never again.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct WebhookCreated {
     id: String,
     url: String,
@@ -34,6 +34,16 @@ struct WebhookCreated {
     message: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/webhooks",
+    operation_id = "createWebhook",
+    tag = "webhooks",
+    request_body = crate::api::action::webhook::create::WebhookInput,
+    responses(
+        (status = 201, description = "The webhook, with its signing secret shown once", body = crate::api::action::webhook::create::WebhookCreated),
+    ),
+)]
 pub(crate) async fn create(
     State(pool): State<Db>,
     auth: Auth,

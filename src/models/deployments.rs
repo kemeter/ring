@@ -201,34 +201,37 @@ mod status_reason_tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct UserConfig {
     pub id: Option<u32>,
     pub group: Option<u32>,
     pub privileged: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, utoipa::ToSchema)]
 pub(crate) struct DeploymentConfig {
     #[serde(default = "default_image_pull_policy")]
     pub(crate) image_pull_policy: String,
     pub(crate) server: Option<String>,
     pub(crate) username: Option<String>,
+    /// Write-only: stored to pull the image, never returned.
+    #[schema(write_only)]
     pub(crate) password: Option<String>,
     pub(crate) user: Option<UserConfig>,
-    /// Opt into resolving registry credentials from the host's Docker config
-    /// (`~/.docker/config.json`) instead of inlining `server`/`username`/
-    /// `password`. The server must also authorize it via
-    /// `use_host_registry_auth`; this flag only *activates* it per-deployment.
-    /// Skipped from serialization when `false` so existing config payloads keep
-    /// their byte-for-byte shape (no DB migration, no API surface change).
+    /// Resolve registry credentials from the host's Docker config
+    /// (`~/.docker/config.json`) instead of inline `server`, `username` and
+    /// `password`. The server must also allow it with `use_host_registry_auth`.
+    /// Omitted from responses when `false`.
+    // Skipped when `false` so existing config payloads keep their
+    // byte-for-byte shape (no DB migration, no API surface change).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) use_host_auth: bool,
-    /// Name of a `Secret` (same namespace) holding registry credentials as a
-    /// Docker `config.json` payload (`dockerconfigjson`). The scheduler decrypts
-    /// it and fills `server`/`username`/`password` before the runtime pulls, so
-    /// the secret is never inlined in the manifest, the database, or the API.
-    /// Mutually exclusive with inline credentials and `use_host_auth`.
+    /// Name of a `Secret` of the same namespace holding registry credentials
+    /// as a Docker `config.json` (`dockerconfigjson`). Ring reads it when it
+    /// pulls the image, so the credentials never appear in the manifest or the
+    /// API. Excludes inline credentials and `use_host_auth`.
+    // The scheduler decrypts it and fills `server`/`username`/`password`
+    // before the runtime pulls, so they are not in the database either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) image_pull_secret: Option<String>,
     /// Seconds an instance is given to exit after the stop signal before it is
@@ -244,8 +247,8 @@ pub(crate) struct DeploymentConfig {
     pub(crate) restart_interval: Option<String>,
     /// VM runtimes only: boot on `image` itself instead of a private copy, and
     /// keep it when the instance goes, so the guest's writes survive a stop, a
-    /// crash or a redeploy. One instance at a time can use the disk. Skipped
-    /// from serialization when `false`, like `use_host_auth`.
+    /// crash or a redeploy. One instance at a time can use the disk. Omitted
+    /// from responses when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) persistent_disk: bool,
     /// VM runtimes only: what cloud-init sets up in the guest besides the
@@ -289,7 +292,7 @@ pub(crate) fn is_service_unit(name: &str) -> bool {
 }
 
 /// `config.cloud_init` of a VM deployment.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CloudInitConfig {
     /// The guest's hostname. Defaults to the instance id.
@@ -310,7 +313,7 @@ pub(crate) struct CloudInitConfig {
 
 /// A user cloud-init creates in the guest. Its password is locked: it logs in
 /// with its SSH keys.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CloudInitUser {
     pub(crate) name: String,
@@ -375,7 +378,9 @@ pub(crate) fn parse_interval(value: &str) -> Result<Duration, String> {
 
 /// Transport protocol for a published port. TCP is the default, preserving the
 /// shape of manifests written before UDP forwarding existed.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default, utoipa::ToSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum PortProtocol {
     #[default]
@@ -392,7 +397,7 @@ impl PortProtocol {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 pub(crate) struct DeploymentPort {
     pub(crate) published: u16,
     pub(crate) target: u16,
@@ -406,7 +411,7 @@ pub(crate) struct DeploymentPort {
     pub(crate) protocol: PortProtocol,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum NetworkMode {
     #[default]
@@ -435,7 +440,7 @@ impl std::str::FromStr for NetworkMode {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, utoipa::ToSchema)]
 pub(crate) struct NetworkConfig {
     #[serde(default)]
     pub(crate) mode: NetworkMode,
@@ -445,7 +450,7 @@ pub(crate) fn default_image_pull_policy() -> String {
     "Always".to_string()
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
 #[serde(untagged)]
 pub(crate) enum EnvValue {
     Plain(String),
@@ -455,7 +460,7 @@ pub(crate) enum EnvValue {
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, utoipa::ToSchema)]
 pub(crate) struct ResourceSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cpu: Option<String>,
@@ -463,7 +468,7 @@ pub(crate) struct ResourceSpec {
     pub(crate) memory: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, utoipa::ToSchema)]
 pub(crate) struct Resource {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) limits: Option<ResourceSpec>,
@@ -478,7 +483,7 @@ pub(crate) struct Resource {
 /// rule scales up and never back down, and `memory_limit_bytes` is 0 when no
 /// limit is configured, which makes a percentage meaningless. Adding
 /// `target_memory` later is a backward-compatible addition to this struct.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, utoipa::ToSchema)]
 pub(crate) struct Autoscale {
     /// Never scale below this. Must be >= 1: scaling to zero is a different
     /// feature (it needs a wake-up path, which Ring has no way to trigger).
@@ -568,7 +573,7 @@ pub(crate) fn parse_memory_string(s: &str) -> Result<i64, String> {
 /// The `restart` block of a manifest: how this deployment is restarted, key by
 /// key over the server's `[server.restart]`. Durations take `s`, `m`, `h` and
 /// `d` units, like the server section.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RestartSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]

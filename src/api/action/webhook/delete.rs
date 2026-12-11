@@ -7,6 +7,19 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+#[utoipa::path(
+    delete,
+    path = "/webhooks/{id}",
+    operation_id = "deleteWebhook",
+    tag = "webhooks",
+    params(
+        ("id" = String, Path, description = "Webhook id"),
+    ),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, description = "Not found"),
+    ),
+)]
 pub(crate) async fn delete(Path(id): Path<String>, State(pool): State<Db>, auth: Auth) -> Response {
     // Scope (`webhooks:write`) is enforced centrally by the auth middleware.
     let existing = match webhook::find(&pool, &id).await {

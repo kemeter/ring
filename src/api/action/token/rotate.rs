@@ -17,6 +17,20 @@ use axum::response::{IntoResponse, Response};
 /// scopes, so allowing a lesser scope here would be a privilege-escalation path
 /// (a non-admin token could rotate an `admin` token and obtain a new admin
 /// secret). Admin parity closes that.
+#[utoipa::path(
+    post,
+    path = "/tokens/{id}/rotate",
+    operation_id = "rotateToken",
+    tag = "tokens",
+    params(
+        ("id" = String, Path, description = "Token id"),
+    ),
+    responses(
+        (status = 201, description = "A new secret, shown once; the old one stops working", body = crate::api::action::token::TokenCreated),
+        (status = 404, description = "Not found"),
+        (status = 409, description = "The token is revoked"),
+    ),
+)]
 pub(crate) async fn rotate(Path(id): Path<String>, State(pool): State<Db>, auth: Auth) -> Response {
     let existing = match find_owned(&pool, &id, &auth.user.id).await {
         Ok(t) => t,

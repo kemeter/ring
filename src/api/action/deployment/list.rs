@@ -84,6 +84,23 @@ where
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/deployments",
+    operation_id = "listDeployments",
+    tag = "deployments",
+    params(
+        ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
+        ("status" = Option<Vec<String>>, Query, description = "Only these statuses"),
+        ("reason" = Option<Vec<String>>, Query, description = "Only these failure reasons"),
+        ("kind" = Option<Vec<String>>, Query, description = "`worker` or `job`"),
+        ("label" = Option<Vec<String>>, Query, description = "`key=value`; a deployment must carry every one"),
+        ("instances" = Option<bool>, Query, description = "Fill `instances` from the runtimes"),
+    ),
+    responses(
+        (status = 200, description = "The deployments", body = Vec<crate::api::dto::deployment::DeploymentOutput>),
+    ),
+)]
 pub(crate) async fn list(
     query_parameters: QueryParameters,
     State(pool): State<Db>,

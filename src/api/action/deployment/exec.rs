@@ -170,6 +170,28 @@ fn status_for(error: &ExecError) -> StatusCode {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/deployments/{id}/exec",
+    operation_id = "execInDeployment",
+    tag = "deployments",
+    security(("bearer" = []), ("ticket" = [])),
+    params(
+        ("id" = String, Path, description = "Deployment id"),
+        ("command" = Vec<String>, Query, description = "argv, one value per argument"),
+        ("tty" = Option<bool>, Query),
+        ("cols" = Option<u16>, Query),
+        ("rows" = Option<u16>, Query),
+        ("container" = Option<String>, Query, description = "Instance to enter; the first running one by default"),
+    ),
+    responses(
+        (status = 101, description = "Switching to a WebSocket attached to the command"),
+        (status = 400, description = "No command, or a nonsensical terminal size", body = crate::api::openapi::ErrorMessage),
+        (status = 404, description = "Not found"),
+        (status = 501, description = "Exec is disabled (with this body), or the runtime does not support it (with none)", body = crate::api::openapi::ErrorMessage),
+        (status = 503, description = "Too many concurrent exec sessions", body = crate::api::openapi::ErrorMessage),
+    ),
+)]
 pub(crate) async fn exec(
     Path(id): Path<String>,
     RawQuery(raw_query): RawQuery,

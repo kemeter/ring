@@ -38,6 +38,16 @@ use tracing::error;
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
+#[utoipa::path(
+    get,
+    path = "/metrics",
+    operation_id = "getMetrics",
+    tag = "server",
+    security(()),
+    responses(
+        (status = 200, description = "Prometheus text, or JSON when `Accept: application/json`", body = String, content_type = "text/plain"),
+    ),
+)]
 pub(crate) async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let mut snap = Snapshot::collect(&state.connection).await;
 
