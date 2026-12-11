@@ -10,6 +10,9 @@ struct Healthz {
     /// `UP`, or `DEGRADED` while a runtime that was unreachable at startup
     /// still waits for its daemon.
     state: String,
+    /// The Ring version, such as `0.14.0`, so a client can tell what this API
+    /// supports.
+    version: &'static str,
     /// Each registered runtime: `UP`, or `DOWN` while it is reconnected.
     runtimes: BTreeMap<String, &'static str>,
 }
@@ -44,6 +47,7 @@ pub(crate) async fn healthz(State(runtimes): State<RuntimeMap>) -> impl IntoResp
         StatusCode::OK,
         Json(Healthz {
             state: state.to_string(),
+            version: env!("CARGO_PKG_VERSION"),
             runtimes,
         }),
     )
@@ -63,6 +67,18 @@ mod tests {
 
         assert_eq!(response.status_code(), StatusCode::OK);
         assert_eq!(response.json::<serde_json::Value>()["state"], "UP");
+    }
+
+    #[tokio::test]
+    async fn healthz_reports_the_ring_version() {
+        let server = TestServer::new(new_test_app().await);
+
+        let response: TestResponse = server.get("/healthz").await;
+
+        assert_eq!(
+            response.json::<serde_json::Value>()["version"],
+            env!("CARGO_PKG_VERSION")
+        );
     }
 
     /// A runtime still waiting for its daemon shows, instead of a green UP
