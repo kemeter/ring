@@ -132,11 +132,12 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_probe_fails_when_port_closed() {
-        // Bind then drop, then try to connect — the port is now free.
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        // A socket bound but not listening holds the port, so no test running
+        // alongside can take it, and refuses every connection to it. Dropping
+        // a listener instead freed the port for whoever bound next.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
 
         let (status, msg) = tcp_probe(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -147,6 +148,7 @@ mod tests {
 
         assert!(matches!(status, HealthCheckStatus::Failed));
         assert!(msg.is_some());
+        drop(socket);
     }
 
     #[tokio::test]
