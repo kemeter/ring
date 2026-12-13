@@ -27,7 +27,14 @@ use crate::api::validation::Problem;
         description = "Ring's HTTP API. Every error that is not listed with a body may answer one of its own, or none.",
         license(name = "MIT")
     ),
-    components(schemas(Problem, ErrorMessage)),
+    // Schemas only a query parameter refers to: utoipa collects those of
+    // bodies, not those of parameters.
+    components(schemas(
+        Problem,
+        ErrorMessage,
+        crate::models::deployments::DeploymentStatus,
+        crate::models::deployments::Reason
+    )),
     modifiers(&SecuritySchemes),
     security(("bearer" = []))
 )]

@@ -1,18 +1,18 @@
 use crate::api::auth::{Auth, filter_by_namespace};
+use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::Db;
+use crate::api::validation::problem_response;
 use crate::models::secret as SecretModel;
 use axum::extract::{FromRequestParts, State};
 use axum::response::Response;
 use axum::{Json, response::IntoResponse};
 use http::StatusCode;
 use http::request::Parts;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
-use url::form_urlencoded::parse;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct QueryParameters {
-    #[serde(default)]
     namespaces: Vec<String>,
 }
 
@@ -20,24 +20,13 @@ impl<S> FromRequestParts<S> for QueryParameters
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, axum::Json<serde_json::Value>);
+    type Rejection = QueryError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let request_uri = parts.uri.clone();
-        let query = request_uri.query().unwrap_or("");
-        let parsed: Vec<(String, String)> = parse(query.as_bytes()).into_owned().collect();
-
-        let mut namespaces = Vec::new();
-
-        for (key, value) in parsed {
-            match key.as_str() {
-                "namespace[]" => namespaces.push(value),
-                "namespace" => namespaces.push(value),
-                _ => {}
-            }
-        }
-
-        Ok(QueryParameters { namespaces })
+        let mut query = ListQuery::parse(parts.uri.query(), &["namespace"])?;
+        Ok(QueryParameters {
+            namespaces: query.all("namespace"),
+        })
     }
 }
 
@@ -61,6 +50,8 @@ struct SecretOutput {
     ),
     responses(
         (status = 200, description = "The secrets, without their values", body = Vec<crate::api::action::secret::list::SecretOutput>),
+        (status = 400, description = "An unknown query parameter, or an empty or invalid value", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 500, description = "The secrets could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn list(
@@ -82,7 +73,11 @@ pub(crate) async fn list(
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list secrets: {}", e);
-            return Json(Vec::<SecretOutput>::new()).into_response();
+            return problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to list secrets",
+            );
         }
     };
 
@@ -147,6 +142,120 @@ mod tests {
         assert!(
             body.iter().all(|s| s.get("value").is_none()),
             "values are never listed"
+        );
+    }
+}
+
+/// The filtering contract of `GET /secrets`.
+#[cfg(test)]
+mod filter_tests {
+    use crate::api::testing::TestApp;
+    use crate::models::secret::set_test_key;
+    use axum::http::StatusCode;
+    use axum_test::TestResponse;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    async fn seeded_admin() -> TestApp {
+        set_test_key();
+        let app = TestApp::admin().await;
+        for namespace in ["sec-a", "sec-b"] {
+            app.namespace(namespace).await;
+        }
+        for (namespace, name) in [("sec-a", "one"), ("sec-a", "two"), ("sec-b", "three")] {
+            app.create(
+                "/secrets",
+                json!({ "namespace": namespace, "name": name, "value": "v" }),
+            )
+            .await;
+        }
+        app
+    }
+
+    async fn names(app: &TestApp, query: &str) -> BTreeSet<String> {
+        let response = app.get(&format!("/secrets?{query}")).await;
+        response.assert_status_ok();
+        response
+            .json::<Vec<serde_json::Value>>()
+            .into_iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn assert_bad_request(response: &TestResponse, mentions: &str) {
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+        let detail = response.json::<serde_json::Value>()["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            detail.contains(mentions),
+            "detail {detail:?} should mention {mentions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_keeps_exactly_that_namespace() {
+        let app = seeded_admin().await;
+        assert_eq!(names(&app, "namespace=sec-a").await, set(&["one", "two"]));
+        assert_eq!(
+            names(&app, "namespace[]=sec-a&namespace=sec-b").await,
+            set(&["one", "two", "three"])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_is_refused_rather_than_ignored() {
+        let app = seeded_admin().await;
+        for key in ["namespaces", "name"] {
+            assert_bad_request(&app.get(&format!("/secrets?{key}=x")).await, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_value_is_refused() {
+        let app = seeded_admin().await;
+        assert_bad_request(&app.get("/secrets?namespace=").await, "namespace");
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_an_empty_list() {
+        let app = seeded_admin().await;
+        sqlx::query("ALTER TABLE secret RENAME TO secret_gone")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let response = app.get("/secrets").await;
+        response.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_sees_only_its_namespaces() {
+        let mut app = seeded_admin().await;
+        app.act_as_pat(&["secrets:read"], &["sec-b"]).await;
+        assert_eq!(names(&app, "").await, set(&["three"]));
+        assert_eq!(names(&app, "namespace=sec-a").await, set(&[]));
+        assert_eq!(
+            names(&app, "namespace=sec-a&namespace=sec-b").await,
+            set(&["three"])
         );
     }
 }
