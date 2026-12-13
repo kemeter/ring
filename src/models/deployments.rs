@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Where a deployment is in its lifecycle.
 ///
 /// Serialized as snake_case, on the wire and in the `deployment.status` column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeploymentStatus {
     /// Accepted, nothing started yet.
@@ -82,7 +82,7 @@ impl FromStr for DeploymentStatus {
 }
 
 /// Why a deployment is backing off or failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
     /// Its instances keep ending.

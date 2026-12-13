@@ -157,6 +157,10 @@ List deployments.
 - `status` or `status[]`: filter by one or more statuses (values below)
 - `reason` or `reason[]`: filter by one or more failure reasons (values below)
 - `kind` or `kind[]`: filter by `worker` or `job` (the CLI flag `--type` maps to this)
+- `label` or `label[]`: `key=value` (percent-encode the `=`), or `key` for any value; a deployment must match every selector
+- `instances`: `true` to resolve the address of each running instance; instance ids are listed either way
+
+Repeating `namespace`, `status`, `reason` or `kind` widens it (any of the values); repeated `label` selectors must all match; different parameters must all match; `instances` is given at most once. An unknown parameter, an empty value, a value that is not UTF-8 once decoded, an unknown `status`, `reason` or `kind`, or an `instances` other than `true` or `false` is refused with a `400` problem naming it, rather than ignored. `GET /configs`, `/secrets` and `/volumes` refuse their query parameters the same way.
 
 **`status` values.** Every deployment carries a `status`, and a `failure` that is `null` unless it is backing off or failed, and then gives the `reason` (`snake_case`) and a human-readable `message`. A deployment that keeps instances serving while another went down (a crash, a liveness check) or cannot start stays in its status, with `failure: null`; its `waiting` field then gives the `reason` and `message` of the last failure, and is `null` once every instance runs. See [Deployment statuses and reasons](/documentation/concepts/deployment-status-lifecycle) for transitions and meaning.
 
@@ -790,6 +794,7 @@ Durability of a named volume is a property of the host filesystem (for the Docke
 **Query parameters:**
 
 - `namespace` or `namespace[]`
+- `name` or `name[]`
 
 **Response:**
 
@@ -1137,6 +1142,13 @@ Revokes a webhook (soft delete). **Response:** `204 No Content`. A revoked webho
 A config is a named blob (typically a config file or JSON document) attached to a namespace. Configs can be mounted into a deployment via a volume of `type: config`.
 
 ### `GET /configs`
+
+**Query parameters:**
+
+- `namespace` or `namespace[]`
+- `name` or `name[]`
+
+**Response:**
 
 ```json
 [

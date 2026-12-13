@@ -774,6 +774,19 @@
         ],
         "type": "object"
       },
+      "DeploymentStatus": {
+        "description": "Where a deployment is in its lifecycle.\n\nSerialized as snake_case, on the wire and in the `deployment.status` column.",
+        "enum": [
+          "pending",
+          "progressing",
+          "running",
+          "backing_off",
+          "completed",
+          "failed",
+          "deleted"
+        ],
+        "type": "string"
+      },
       "DeploymentVolume": {
         "properties": {
           "destination": {
@@ -1581,6 +1594,22 @@
           "created_at"
         ],
         "type": "object"
+      },
+      "Reason": {
+        "description": "Why a deployment is backing off or failed.",
+        "enum": [
+          "crash_loop",
+          "run_failed",
+          "image_pull",
+          "spec_rejected",
+          "config_missing",
+          "insufficient_resources",
+          "network",
+          "file_system",
+          "readiness_timeout",
+          "error"
+        ],
+        "type": "string"
       },
       "ReloadSignal": {
         "description": "Signal sent to an instance's main process after its config was rewritten\nlive, for applications that reload on a signal rather than by watching the\nfile. Limited to the signals applications use for that purpose: a\nterminating signal here would turn a config edit into an outage.",
@@ -2606,6 +2635,16 @@
             },
             "description": "The configs"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unknown query parameter, or an empty or invalid value"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -2625,6 +2664,16 @@
               }
             },
             "description": "The token lacks the `configs:read` scope, or access to the namespace involved"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The configs could not be read"
           }
         },
         "tags": [
@@ -2950,43 +2999,43 @@
             }
           },
           {
-            "description": "Only these statuses",
+            "description": "Only these statuses. Repeat it for any of several",
             "in": "query",
             "name": "status",
             "required": false,
             "schema": {
               "items": {
-                "type": "string"
+                "$ref": "#/components/schemas/DeploymentStatus"
               },
               "type": "array"
             }
           },
           {
-            "description": "Only these failure reasons",
+            "description": "Only these failure reasons. Repeat it for any of several",
             "in": "query",
             "name": "reason",
             "required": false,
             "schema": {
               "items": {
-                "type": "string"
+                "$ref": "#/components/schemas/Reason"
               },
               "type": "array"
             }
           },
           {
-            "description": "`worker` or `job`",
+            "description": "Only these kinds",
             "in": "query",
             "name": "kind",
             "required": false,
             "schema": {
               "items": {
-                "type": "string"
+                "$ref": "#/components/schemas/DeploymentKind"
               },
               "type": "array"
             }
           },
           {
-            "description": "`key=value`; a deployment must carry every one",
+            "description": "`key=value`, or `key` for any value; a deployment must match every one, so repeating it narrows the list",
             "in": "query",
             "name": "label",
             "required": false,
@@ -2998,7 +3047,7 @@
             }
           },
           {
-            "description": "Fill `instances` from the runtimes",
+            "description": "`true` to resolve the address of each running instance. Instance ids are listed either way. Give it at most once",
             "in": "query",
             "name": "instances",
             "required": false,
@@ -3021,6 +3070,16 @@
             },
             "description": "The deployments"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unknown query parameter, or an empty or invalid value"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -3040,6 +3099,16 @@
               }
             },
             "description": "The token lacks the `deployments:read` scope, or access to the namespace involved"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The deployments could not be read"
           }
         },
         "tags": [
@@ -4668,6 +4737,16 @@
             },
             "description": "The secrets, without their values"
           },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unknown query parameter, or an empty or invalid value"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -4687,6 +4766,16 @@
               }
             },
             "description": "The token lacks the `secrets:read` scope, or access to the namespace involved"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The secrets could not be read"
           }
         },
         "tags": [
@@ -5623,6 +5712,18 @@
               },
               "type": "array"
             }
+          },
+          {
+            "description": "Only these names. Repeat it, or use `name[]`",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
           }
         ],
         "responses": {
@@ -5638,6 +5739,16 @@
               }
             },
             "description": "The volumes"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unknown query parameter, or an empty or invalid value"
           },
           "401": {
             "content": {
@@ -5658,6 +5769,16 @@
               }
             },
             "description": "The token lacks the `volumes:read` scope, or access to the namespace involved"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The volumes could not be read"
           }
         },
         "tags": [

@@ -1,85 +1,79 @@
 use axum::extract::{FromRequestParts, State};
 use axum::{Json, response::IntoResponse};
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use http::request::Parts;
 
-use serde::Deserialize;
-
-use url::form_urlencoded::parse;
-
 use crate::api::auth::{Auth, filter_by_namespace};
 use crate::api::dto::deployment::{DeploymentInstance, DeploymentOutput};
+use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::{Db, RuntimeMap};
-use crate::models::deployments;
+use crate::api::validation::problem_response;
+use crate::models::deployments::{self, DeploymentStatus, Reason};
 use http::StatusCode;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct QueryParameters {
-    #[serde(default)]
     namespaces: Vec<String>,
-    #[serde(default)]
-    status: Vec<String>,
-    #[serde(default)]
-    reason: Vec<String>,
-    #[serde(default)]
+    status: Vec<DeploymentStatus>,
+    reason: Vec<Reason>,
     kind: Vec<String>,
-    /// `key=value` label selectors. A deployment matches only if it carries
-    /// every selector. Stored as JSON in the `labels` column, so this is
-    /// filtered in memory rather than in SQL.
-    #[serde(default)]
-    labels: Vec<String>,
-    /// When true, resolve each deployment's live running instances (and their
-    /// addresses) from the runtime. This queries the runtime once per
-    /// deployment, so it is opt-in: a plain `list` stays a single cheap DB read
-    /// instead of an N-roundtrip fan-out to Docker.
-    #[serde(default)]
+    /// `key` or `key=value` label selectors. A deployment matches only if it
+    /// satisfies every one. Labels are stored as JSON in the `labels` column,
+    /// so they are matched in memory rather than in SQL.
+    labels: Vec<(String, Option<String>)>,
+    /// When true, resolve the address of each running instance from the
+    /// runtime. That costs one inspect per instance, so it is opt-in; the
+    /// instance ids themselves are always listed.
     instances: bool,
 }
+
+const KINDS: &[&str] = &["worker", "job"];
 
 impl<S> FromRequestParts<S> for QueryParameters
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, axum::Json<serde_json::Value>);
+    type Rejection = QueryError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let request_uri = parts.uri.clone();
+        let mut query = ListQuery::parse(
+            parts.uri.query(),
+            &[
+                "namespace",
+                "status",
+                "reason",
+                "kind",
+                "label",
+                "instances",
+            ],
+        )?;
 
-        let query = request_uri.query().unwrap_or("");
-        let parsed: Vec<(String, String)> = parse(query.as_bytes()).into_owned().collect();
-
-        let mut status = Vec::new();
-        let mut reason = Vec::new();
-        let mut namespaces = Vec::new();
-        let mut kind = Vec::new();
-        let mut labels = Vec::new();
-        let mut instances = false;
-
-        for (key, value) in parsed {
-            match key.as_str() {
-                "namespace[]" => namespaces.push(value),
-                "namespace" => namespaces.push(value),
-                "status[]" => status.push(value),
-                "status" => status.push(value),
-                "reason[]" => reason.push(value),
-                "reason" => reason.push(value),
-                "kind[]" => kind.push(value),
-                "kind" => kind.push(value),
-                "label[]" => labels.push(value),
-                "label" => labels.push(value),
-                "instances" => instances = matches!(value.as_str(), "true" | "1"),
-                _ => {}
-            }
-        }
+        let labels = query
+            .all("label")
+            .into_iter()
+            .map(|selector| {
+                let (key, value) = match selector.split_once('=') {
+                    Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                    None => (selector.clone(), None),
+                };
+                if key.is_empty() {
+                    return Err(QueryError(format!(
+                        "label selector `{selector}` has no key"
+                    )));
+                }
+                Ok((key, value))
+            })
+            .collect::<Result<_, _>>()?;
 
         Ok(QueryParameters {
-            namespaces,
-            status,
-            reason,
-            kind,
+            namespaces: query.all("namespace"),
+            status: query.all_parsed("status", |v| DeploymentStatus::from_str(v).ok())?,
+            reason: query.all_parsed("reason", |v| Reason::from_str(v).ok())?,
+            kind: query.all_parsed("kind", |v| KINDS.contains(&v).then(|| v.to_string()))?,
             labels,
-            instances,
+            instances: query.flag("instances")?,
         })
     }
 }
@@ -91,14 +85,16 @@ where
     tag = "deployments",
     params(
         ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
-        ("status" = Option<Vec<String>>, Query, description = "Only these statuses"),
-        ("reason" = Option<Vec<String>>, Query, description = "Only these failure reasons"),
-        ("kind" = Option<Vec<String>>, Query, description = "`worker` or `job`"),
-        ("label" = Option<Vec<String>>, Query, description = "`key=value`; a deployment must carry every one"),
-        ("instances" = Option<bool>, Query, description = "Fill `instances` from the runtimes"),
+        ("status" = Option<Vec<crate::models::deployments::DeploymentStatus>>, Query, description = "Only these statuses. Repeat it for any of several"),
+        ("reason" = Option<Vec<crate::models::deployments::Reason>>, Query, description = "Only these failure reasons. Repeat it for any of several"),
+        ("kind" = Option<Vec<crate::api::action::deployment::create::DeploymentKind>>, Query, description = "Only these kinds"),
+        ("label" = Option<Vec<String>>, Query, description = "`key=value`, or `key` for any value; a deployment must match every one, so repeating it narrows the list"),
+        ("instances" = Option<bool>, Query, description = "`true` to resolve the address of each running instance. Instance ids are listed either way. Give it at most once"),
     ),
     responses(
         (status = 200, description = "The deployments", body = Vec<crate::api::dto::deployment::DeploymentOutput>),
+        (status = 400, description = "An unknown query parameter, or an empty or invalid value", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 500, description = "The deployments could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn list(
@@ -119,11 +115,25 @@ pub(crate) async fn list(
     }
 
     if !query_parameters.status.is_empty() {
-        filters.insert(String::from("status"), query_parameters.status);
+        filters.insert(
+            String::from("status"),
+            query_parameters
+                .status
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
     }
 
     if !query_parameters.reason.is_empty() {
-        filters.insert(String::from("reason"), query_parameters.reason);
+        filters.insert(
+            String::from("reason"),
+            query_parameters
+                .reason
+                .iter()
+                .map(|r| r.to_string())
+                .collect(),
+        );
     }
 
     if !query_parameters.kind.is_empty() {
@@ -134,24 +144,18 @@ pub(crate) async fn list(
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list deployments: {}", e);
-            return Json(deployments).into_response();
+            return problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to list deployments",
+            );
         }
     };
 
     let list_deployments =
         filter_by_namespace(&auth.source, list_deployments, |d| d.namespace.as_str());
 
-    // Labels live as JSON in the `labels` column, so they can't go through the
-    // column-based SQL filter — match them in memory. Each selector is `key` or
-    // `key=value`; a deployment must satisfy every selector to be kept.
-    let label_selectors: Vec<(String, Option<String>)> = query_parameters
-        .labels
-        .iter()
-        .map(|sel| match sel.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (sel.clone(), None),
-        })
-        .collect();
+    let label_selectors = &query_parameters.labels;
 
     let matches_labels = |deployment: &deployments::Deployment| {
         label_selectors.iter().all(|(k, want)| match want {
@@ -275,5 +279,407 @@ mod tests {
 
         let deployments = response.json::<Vec<DeploymentOutput>>();
         assert!(!deployments.is_empty());
+    }
+}
+
+/// The filtering contract of `GET /deployments`: exact results for each
+/// filter, a 400 for a filter it cannot honour rather than a silently wider or
+/// empty list, a 500 when the database fails, and the token's namespace
+/// boundary applied whatever the query asks for.
+#[cfg(test)]
+mod filter_tests {
+    use crate::api::testing::TestApp;
+    use axum::http::StatusCode;
+    use axum_test::TestResponse;
+    use std::collections::BTreeSet;
+
+    struct Seed {
+        id: &'static str,
+        namespace: &'static str,
+        status: &'static str,
+        kind: &'static str,
+        reason: Option<&'static str>,
+        labels: &'static str,
+    }
+
+    /// Deployments in namespaces of their own, so the shared fixtures never
+    /// match a query that names these namespaces.
+    const SEEDS: &[Seed] = &[
+        Seed {
+            id: "f-a-web",
+            namespace: "flt-a",
+            status: "running",
+            kind: "worker",
+            reason: None,
+            labels: r#"{"tier":"web","env":"prod"}"#,
+        },
+        Seed {
+            id: "f-a-api",
+            namespace: "flt-a",
+            status: "failed",
+            kind: "worker",
+            reason: Some("crash_loop"),
+            labels: r#"{"tier":"api","env":"prod"}"#,
+        },
+        Seed {
+            id: "f-a-job",
+            namespace: "flt-a",
+            status: "completed",
+            kind: "job",
+            reason: None,
+            labels: r#"{"env":"staging"}"#,
+        },
+        Seed {
+            id: "f-b-web",
+            namespace: "flt-b",
+            status: "running",
+            kind: "worker",
+            reason: None,
+            labels: r#"{"tier":"web","env":"staging"}"#,
+        },
+        Seed {
+            id: "f-b-pull",
+            namespace: "flt-b",
+            status: "backing_off",
+            kind: "worker",
+            reason: Some("image_pull"),
+            labels: r#"{}"#,
+        },
+        Seed {
+            id: "f-c-job",
+            namespace: "flt-c",
+            status: "failed",
+            kind: "job",
+            reason: Some("run_failed"),
+            labels: r#"{"tier":"web"}"#,
+        },
+    ];
+
+    async fn seeded_admin() -> TestApp {
+        let app = TestApp::admin().await;
+        seed(&app).await;
+        app
+    }
+
+    async fn seed(app: &TestApp) {
+        for s in SEEDS {
+            sqlx::query(
+                "INSERT INTO deployment (id, created_at, status, reason, namespace, name, image, replicas, runtime, kind, labels, environment, volumes) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'nginx', 1, 'docker', ?, ?, '{}', '[]')",
+            )
+            .bind(s.id)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(s.status)
+            .bind(s.reason)
+            .bind(s.namespace)
+            .bind(s.id)
+            .bind(s.kind)
+            .bind(s.labels)
+            .execute(&app.pool)
+            .await
+            .expect("seed a deployment");
+        }
+    }
+
+    async fn ids(app: &TestApp, query: &str) -> BTreeSet<String> {
+        let response = app.get(&format!("/deployments?{query}")).await;
+        response.assert_status_ok();
+        response
+            .json::<Vec<serde_json::Value>>()
+            .into_iter()
+            .map(|d| d["id"].as_str().expect("an id").to_string())
+            .collect()
+    }
+
+    fn set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// A 400 problem+json whose detail names what was refused.
+    fn assert_bad_request(response: &TestResponse, mentions: &str) {
+        response.assert_status(StatusCode::BAD_REQUEST);
+        let content_type = response.header("content-type");
+        assert!(
+            content_type
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json"),
+            "got content-type {content_type:?}"
+        );
+        let body: serde_json::Value = response.json();
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(mentions),
+            "detail {detail:?} should mention {mentions:?}"
+        );
+    }
+
+    // --- Exact results -----------------------------------------------------
+
+    #[tokio::test]
+    async fn namespace_keeps_exactly_that_namespace() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(&app, "namespace=flt-b").await,
+            set(&["f-b-web", "f-b-pull"])
+        );
+    }
+
+    #[tokio::test]
+    async fn bracketed_and_bare_keys_are_the_same_filter() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(&app, "namespace[]=flt-a&namespace=flt-c").await,
+            set(&["f-a-web", "f-a-api", "f-a-job", "f-c-job"])
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_values_of_one_filter_are_a_union() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(
+                &app,
+                "namespace=flt-a&namespace=flt-b&status=running&status=completed"
+            )
+            .await,
+            set(&["f-a-web", "f-a-job", "f-b-web"])
+        );
+    }
+
+    #[tokio::test]
+    async fn different_filters_must_all_match() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(&app, "namespace=flt-a&status=failed&kind=worker").await,
+            set(&["f-a-api"])
+        );
+    }
+
+    #[tokio::test]
+    async fn kind_keeps_only_that_kind() {
+        let app = seeded_admin().await;
+        let ns = "namespace=flt-a&namespace=flt-b&namespace=flt-c";
+        assert_eq!(
+            ids(&app, &format!("{ns}&kind=job")).await,
+            set(&["f-a-job", "f-c-job"])
+        );
+        assert_eq!(
+            ids(&app, &format!("{ns}&kind=worker")).await,
+            set(&["f-a-web", "f-a-api", "f-b-web", "f-b-pull"])
+        );
+    }
+
+    #[tokio::test]
+    async fn reason_keeps_only_that_reason() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(&app, "reason=crash_loop&reason=image_pull").await,
+            set(&["f-a-api", "f-b-pull"])
+        );
+    }
+
+    #[tokio::test]
+    async fn label_key_value_must_match() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(
+                &app,
+                "namespace=flt-a&namespace=flt-b&namespace=flt-c&label=tier%3Dweb"
+            )
+            .await,
+            set(&["f-a-web", "f-b-web", "f-c-job"])
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_label_key_means_the_label_exists() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(
+                &app,
+                "namespace=flt-a&namespace=flt-b&namespace=flt-c&label=tier"
+            )
+            .await,
+            set(&["f-a-web", "f-a-api", "f-b-web", "f-c-job"])
+        );
+    }
+
+    #[tokio::test]
+    async fn every_label_selector_must_match() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(
+                &app,
+                "namespace=flt-a&namespace=flt-b&label[]=tier%3Dweb&label[]=env%3Dprod"
+            )
+            .await,
+            set(&["f-a-web"])
+        );
+    }
+
+    #[tokio::test]
+    async fn labels_combine_with_column_filters() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(
+                &app,
+                "namespace=flt-a&namespace=flt-b&status=running&label=env%3Dstaging"
+            )
+            .await,
+            set(&["f-b-web"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_namespace_with_no_deployment_is_an_empty_list() {
+        let app = seeded_admin().await;
+        assert_eq!(ids(&app, "namespace=nowhere").await, set(&[]));
+    }
+
+    #[tokio::test]
+    async fn instances_accepts_true_and_false() {
+        let app = seeded_admin().await;
+        for value in ["true", "false"] {
+            app.get(&format!("/deployments?namespace=flt-a&instances={value}"))
+                .await
+                .assert_status_ok();
+        }
+    }
+
+    // --- Refused filters ---------------------------------------------------
+
+    #[tokio::test]
+    async fn an_unknown_key_is_refused_rather_than_ignored() {
+        let app = seeded_admin().await;
+        // A typo would otherwise list every deployment.
+        for key in ["namespaces", "stauts", "type", "labels"] {
+            let response = app.get(&format!("/deployments?{key}=x")).await;
+            assert_bad_request(&response, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_status_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?status=runing").await;
+        assert_bad_request(&response, "runing");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kind_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?kind=wroker").await;
+        assert_bad_request(&response, "wroker");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_reason_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?reason=crashloop").await;
+        assert_bad_request(&response, "crashloop");
+    }
+
+    #[tokio::test]
+    async fn an_empty_value_is_refused() {
+        let app = seeded_admin().await;
+        for key in ["namespace", "status", "kind", "reason", "label"] {
+            let response = app.get(&format!("/deployments?{key}=")).await;
+            assert_bad_request(&response, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_label_selector_without_a_key_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?label=%3Dweb").await;
+        assert_bad_request(&response, "label");
+    }
+
+    #[tokio::test]
+    async fn instances_refuses_anything_but_a_boolean() {
+        let app = seeded_admin().await;
+        for value in ["tru", "yes", "TRUE", ""] {
+            let response = app.get(&format!("/deployments?instances={value}")).await;
+            assert_bad_request(&response, "instances");
+        }
+    }
+
+    #[tokio::test]
+    async fn instances_given_twice_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?instances=true&instances=false").await;
+        assert_bad_request(&response, "instances");
+    }
+
+    #[tokio::test]
+    async fn a_value_that_is_not_utf8_is_refused() {
+        let app = seeded_admin().await;
+        let response = app.get("/deployments?namespace=%FF").await;
+        assert_bad_request(&response, "namespace");
+    }
+
+    // --- Failures ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_an_empty_list() {
+        let app = seeded_admin().await;
+        sqlx::query("ALTER TABLE deployment RENAME TO deployment_gone")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let response = app.get("/deployments").await;
+        response.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        let content_type = response.header("content-type");
+        assert!(
+            content_type
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json"),
+            "got content-type {content_type:?}"
+        );
+    }
+
+    // --- Namespace-restricted tokens --------------------------------------
+
+    async fn seeded_pat(namespaces: &[&str]) -> TestApp {
+        let mut app = seeded_admin().await;
+        app.act_as_pat(&["deployments:read"], namespaces).await;
+        app
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_without_filter_lists_exactly_its_namespaces() {
+        let app = seeded_pat(&["flt-a", "flt-c"]).await;
+        assert_eq!(
+            ids(&app, "").await,
+            set(&["f-a-web", "f-a-api", "f-a-job", "f-c-job"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_asking_for_another_namespace_gets_nothing() {
+        let app = seeded_pat(&["flt-a"]).await;
+        assert_eq!(ids(&app, "namespace=flt-b").await, set(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_asking_for_mixed_namespaces_gets_only_its_own() {
+        let app = seeded_pat(&["flt-a"]).await;
+        assert_eq!(
+            ids(&app, "namespace=flt-a&namespace=flt-b&status=running").await,
+            set(&["f-a-web"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_keeps_its_boundary_under_every_filter() {
+        let app = seeded_pat(&["flt-b"]).await;
+        assert_eq!(ids(&app, "label=tier").await, set(&["f-b-web"]));
+        assert_eq!(ids(&app, "kind=job").await, set(&[]));
+        assert_eq!(
+            ids(&app, "reason=crash_loop&reason=image_pull").await,
+            set(&["f-b-pull"])
+        );
     }
 }

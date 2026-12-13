@@ -4,21 +4,18 @@ use std::collections::HashMap;
 
 use http::request::Parts;
 
-use serde::Deserialize;
-
 use crate::api::auth::{Auth, filter_by_namespace};
 use crate::api::dto::config::ConfigOutput;
+use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::Db;
+use crate::api::validation::problem_response;
 use crate::models::config as ConfigModel;
 use axum::response::Response;
 use http::StatusCode;
-use url::form_urlencoded::parse;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct QueryParameters {
-    #[serde(default)]
     namespaces: Vec<String>,
-    #[serde(default)]
     names: Vec<String>,
 }
 
@@ -26,28 +23,14 @@ impl<S> FromRequestParts<S> for QueryParameters
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, axum::Json<serde_json::Value>);
+    type Rejection = QueryError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let request_uri = parts.uri.clone();
-
-        let query = request_uri.query().unwrap_or("");
-        let parsed: Vec<(String, String)> = parse(query.as_bytes()).into_owned().collect();
-
-        let mut namespaces = Vec::new();
-        let mut names = Vec::new();
-
-        for (key, value) in parsed {
-            match key.as_str() {
-                "namespace[]" => namespaces.push(value),
-                "namespace" => namespaces.push(value),
-                "name[]" => names.push(value),
-                "name" => names.push(value),
-                _ => {}
-            }
-        }
-
-        Ok(QueryParameters { namespaces, names })
+        let mut query = ListQuery::parse(parts.uri.query(), &["namespace", "name"])?;
+        Ok(QueryParameters {
+            namespaces: query.all("namespace"),
+            names: query.all("name"),
+        })
     }
 }
 
@@ -62,6 +45,8 @@ where
     ),
     responses(
         (status = 200, description = "The configs", body = Vec<crate::api::dto::config::ConfigOutput>),
+        (status = 400, description = "An unknown query parameter, or an empty or invalid value", body = crate::api::validation::Problem, content_type = "application/problem+json"),
+        (status = 500, description = "The configs could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn list(
@@ -89,7 +74,11 @@ pub(crate) async fn list(
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list configs: {}", e);
-            return Json(configs).into_response();
+            return problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to list configs",
+            );
         }
     };
 
@@ -254,5 +243,132 @@ mod tests {
 
         let configs = response.json::<Vec<ConfigOutput>>();
         assert_eq!(0, configs.len());
+    }
+}
+
+/// The filtering contract of `GET /configs`, on the shared config fixtures:
+/// `kemeter/nginx.conf`, `production/app.properties`,
+/// `production/redis.conf` and `staging/app.properties`.
+#[cfg(test)]
+mod filter_tests {
+    use crate::api::testing::TestApp;
+    use axum::http::StatusCode;
+    use axum_test::TestResponse;
+    use std::collections::BTreeSet;
+
+    async fn pairs(app: &TestApp, query: &str) -> BTreeSet<(String, String)> {
+        let response = app.get(&format!("/configs?{query}")).await;
+        response.assert_status_ok();
+        response
+            .json::<Vec<serde_json::Value>>()
+            .into_iter()
+            .map(|c| {
+                (
+                    c["namespace"].as_str().unwrap().to_string(),
+                    c["name"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn set(pairs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, c)| (n.to_string(), c.to_string()))
+            .collect()
+    }
+
+    fn assert_bad_request(response: &TestResponse, mentions: &str) {
+        response.assert_status(StatusCode::BAD_REQUEST);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+        let detail = response.json::<serde_json::Value>()["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            detail.contains(mentions),
+            "detail {detail:?} should mention {mentions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_and_name_must_both_match() {
+        let app = TestApp::admin().await;
+        assert_eq!(
+            pairs(&app, "namespace=production&name=app.properties").await,
+            set(&[("production", "app.properties")])
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_names_are_a_union() {
+        let app = TestApp::admin().await;
+        assert_eq!(
+            pairs(&app, "name[]=nginx.conf&name=redis.conf").await,
+            set(&[("kemeter", "nginx.conf"), ("production", "redis.conf")])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_is_refused_rather_than_ignored() {
+        let app = TestApp::admin().await;
+        // `names` would otherwise list every config.
+        for key in ["names", "namespaces", "label"] {
+            assert_bad_request(&app.get(&format!("/configs?{key}=x")).await, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_value_is_refused() {
+        let app = TestApp::admin().await;
+        for key in ["namespace", "name"] {
+            assert_bad_request(&app.get(&format!("/configs?{key}=")).await, key);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_an_empty_list() {
+        let app = TestApp::admin().await;
+        sqlx::query("ALTER TABLE config RENAME TO config_gone")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let response = app.get("/configs").await;
+        response.assert_status(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restricted_token_sees_only_its_namespaces() {
+        let mut app = TestApp::admin().await;
+        app.act_as_pat(&["configs:read"], &["production"]).await;
+        assert_eq!(
+            pairs(&app, "").await,
+            set(&[
+                ("production", "app.properties"),
+                ("production", "redis.conf")
+            ])
+        );
+        assert_eq!(pairs(&app, "namespace=staging").await, set(&[]));
+        assert_eq!(
+            pairs(
+                &app,
+                "namespace=staging&namespace=production&name=app.properties"
+            )
+            .await,
+            set(&[("production", "app.properties")])
+        );
     }
 }

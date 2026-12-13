@@ -11,6 +11,13 @@ The API used to drop any key of a JSON body it did not know, at any depth: a typ
 - Update the CLI along with the server: an older `ring apply` sends keys of its own (`files`, `interpolate`, and `namespace` on a config update).
 - Scripts and integrations calling the API directly must send only the documented fields.
 
+### Strict list filters
+
+`GET /deployments`, `/configs`, `/secrets` and `/volumes` used to ignore a query parameter they did not know, and to accept any value: a typo such as `?namespaces=prod` listed every namespace, and `?status=runing` listed nothing. They now answer `400` (`application/problem+json`, the parameter or value in `detail`) for an unknown parameter, an empty value, an unknown `status`, `reason` or `kind`, and an `instances` other than `true` or `false`.
+
+- Scripts that pass `instances=1` must pass `instances=true`.
+- Integrations that add parameters of their own to these URLs must drop them.
+
 ### API listen address
 
 The server used to listen on the `host` of the current context, which `ring init` set to the machine's LAN IP. It now listens on `[server] bind`, `127.0.0.1` by default, so the API is no longer reachable from other machines until you choose to expose it.

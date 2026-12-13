@@ -585,6 +585,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn every_schema_reference_of_the_openapi_document_resolves() {
+        fn refs(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(r)) = map.get("$ref") {
+                        found.push(r.clone());
+                    }
+                    map.values().for_each(|v| refs(v, found));
+                }
+                serde_json::Value::Array(items) => items.iter().for_each(|v| refs(v, found)),
+                _ => {}
+            }
+        }
+
+        let document = served_openapi().await;
+        let mut found = Vec::new();
+        refs(&document, &mut found);
+        let schemas = &document["components"]["schemas"];
+        let dangling: Vec<_> = found
+            .iter()
+            .filter(|r| {
+                r.strip_prefix("#/components/schemas/")
+                    .is_none_or(|name| schemas.get(name).is_none())
+            })
+            .collect();
+        assert!(dangling.is_empty(), "unresolved references: {dangling:?}");
+    }
+
+    #[tokio::test]
     async fn the_openapi_document_lists_every_route_with_auth_where_needed() {
         let document = served_openapi().await;
         let paths = document["paths"].as_object().unwrap();
