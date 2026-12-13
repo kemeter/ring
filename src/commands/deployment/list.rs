@@ -26,7 +26,7 @@ pub(crate) fn command_config() -> Command {
                 .action(ArgAction::Append)
                 .short('s')
                 .long("status")
-                .help("Filter by status (pending, progressing, running, backing_off, completed, failed, deleted)"),
+                .help("Filter by status (pending, progressing, running, backing_off, completed, failed, deleted); deleted deployments are hidden unless asked for"),
         )
         .arg(
             Arg::new("reason")

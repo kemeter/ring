@@ -90,20 +90,25 @@ pub(crate) async fn find(pool: &SqlitePool, id: &str) -> Result<Option<Volume>, 
     get_by_id(pool, id).await
 }
 
-const ALLOWED_FILTER_COLUMNS: &[&str] = &["namespace", "name"];
+/// Which volumes [`find_all`] returns: `None` puts no constraint, `Some`
+/// keeps those matching one of its values (none for an empty list).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VolumeFilter {
+    pub(crate) namespaces: Option<Vec<String>>,
+    pub(crate) names: Option<Vec<String>>,
+}
 
 pub(crate) async fn find_all(
     pool: &SqlitePool,
-    filters: HashMap<String, Vec<String>>,
+    filter: &VolumeFilter,
 ) -> Result<Vec<Volume>, sqlx::Error> {
-    let (query, values) = crate::models::query::build_filtered_query(
-        &format!("SELECT {COLUMNS} FROM volumes"),
-        &filters,
-        ALLOWED_FILTER_COLUMNS,
-    );
+    let mut conditions = crate::models::query::Conditions::new();
+    conditions.any_of("namespace", filter.namespaces.as_deref());
+    conditions.any_of("name", filter.names.as_deref());
+    let query = conditions.apply(&format!("SELECT {COLUMNS} FROM volumes"));
 
     let mut q = sqlx::query_as::<_, Volume>(sqlx::AssertSqlSafe(query));
-    for val in &values {
+    for val in conditions.values() {
         q = q.bind(val);
     }
 

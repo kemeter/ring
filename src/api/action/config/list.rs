@@ -1,10 +1,9 @@
 use axum::extract::{FromRequestParts, State};
 use axum::{Json, response::IntoResponse};
-use std::collections::HashMap;
 
 use http::request::Parts;
 
-use crate::api::auth::{Auth, filter_by_namespace};
+use crate::api::auth::{Auth, filter_by_namespace, namespace_scope};
 use crate::api::dto::config::ConfigOutput;
 use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::Db;
@@ -54,23 +53,17 @@ pub(crate) async fn list(
     State(pool): State<Db>,
     auth: Auth,
 ) -> Response {
-    // Scope (`configs:read`) is enforced centrally. The result is filtered
-    // through the token's namespace boundary so a namespace-scoped PAT never
-    // sees configs outside its namespaces, regardless of the `?namespace=`
-    // filter it supplies.
+    // Scope (`configs:read`) is enforced centrally. The token's namespace boundary
+    // goes into the query, so the database never reads another namespace's
+    // configs; `filter_by_namespace` below stays as a second guard.
     let mut configs: Vec<ConfigOutput> = Vec::new();
 
-    let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+    let filter = ConfigModel::ConfigFilter {
+        namespaces: namespace_scope(&auth.source, query_parameters.namespaces),
+        names: (!query_parameters.names.is_empty()).then_some(query_parameters.names),
+    };
 
-    if !query_parameters.namespaces.is_empty() {
-        filters.insert(String::from("namespace"), query_parameters.namespaces);
-    }
-
-    if !query_parameters.names.is_empty() {
-        filters.insert(String::from("name"), query_parameters.names);
-    }
-
-    let list_configs = match ConfigModel::find_all(&pool, filters).await {
+    let list_configs = match ConfigModel::find_all(&pool, &filter).await {
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list configs: {}", e);

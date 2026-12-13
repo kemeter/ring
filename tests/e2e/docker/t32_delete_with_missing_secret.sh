@@ -97,21 +97,23 @@ log "secret deleted — deployment now references a missing secret"
 "$RING_BIN" deployment delete "$DEPLOYMENT_ID"
 
 # === it must fully disappear, not get stuck in `deleted` ===
-# Poll the deployment listing: once purged, get_deployment_id returns empty.
+# Ask for the deployment by id: the listing leaves deleted deployments out, so
+# a row stuck in `deleted` would vanish from it as if it had been purged.
+code=""
 deadline=$((SECONDS + 60))
 while [ $SECONDS -lt $deadline ]; do
-  still=$(get_deployment_id "ring-e2e" "doomed" || true)
-  if [ -z "$still" ]; then
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$RING_URL/deployments/$DEPLOYMENT_ID" \
+    -H "Authorization: Bearer $TOKEN")
+  if [ "$code" = "404" ]; then
     log "deployment purged from the store ✓"
     break
   fi
   sleep 3
 done
 
-still=$(get_deployment_id "ring-e2e" "doomed" || true)
-if [ -n "$still" ]; then
+if [ "$code" != "404" ]; then
   curl -fsS "$RING_URL/deployments/$DEPLOYMENT_ID" -H "Authorization: Bearer $TOKEN" >&2 || true
-  fail "deployment $DEPLOYMENT_ID stuck in 'deleted' — never purged despite missing secret"
+  fail "deployment $DEPLOYMENT_ID stuck in 'deleted' — never purged despite missing secret (last: $code)"
 fi
 
 # Containers must be gone too.

@@ -1830,16 +1830,16 @@ pub(crate) async fn schedule(
         // next tick: everything but a finished job and a deployment that gave
         // up (see `DeploymentStatus::is_reconciled`). A deployment backing off is
         // reconciled too: only its next start waits.
-        let mut filters = HashMap::new();
-        filters.insert(
-            String::from("status"),
-            DeploymentStatus::all()
-                .into_iter()
-                .filter(|status| status.is_reconciled())
-                .map(|status| status.to_string())
-                .collect(),
-        );
-        let mut list_deployments = match deployments::find_all(&pool, filters).await {
+        let filter = deployments::DeploymentFilter {
+            statuses: Some(
+                DeploymentStatus::all()
+                    .into_iter()
+                    .filter(|status| status.is_reconciled())
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let mut list_deployments = match deployments::find_all(&pool, &filter).await {
             Ok(list) => list,
             Err(e) => {
                 error!("Failed to fetch deployments: {}", e);

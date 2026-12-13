@@ -86,7 +86,7 @@ Local mode is always available; there's nothing to disable, it only runs when yo
 ## What the dashboard currently shows
 
 - A login screen
-- A list of all deployments visible to your account, with namespace / name / runtime / status / replicas / image, plus namespace filters
+- A list of the deployments visible to your account, with namespace / name / runtime / status / replicas / image, plus namespace and status filters. Deleted deployments are listed only when the `deleted` status is picked
 - A **New deployment** page (`/deployments/new`): namespace, name, image, runtime, kind, replicas, command (one argument per line), environment variables (plain or from a secret) and ports. **Edit as JSON** opens the whole `POST /deployments` body for the other fields (volumes, health checks, resources…). Using the name of an existing deployment in the namespace rolls out a new version of it
 - A deployment **detail page** (`/deployments/{id}`) with:
   - Overview and configured resources

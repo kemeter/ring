@@ -20,7 +20,6 @@ use crate::api::dto::stats::InstanceStatsOutput;
 use crate::api::server::RuntimeMap;
 use crate::models::deployments::{self, DeploymentStatus};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -117,13 +116,12 @@ pub(crate) async fn refresh(
     runtimes: &RuntimeMap,
     now_unix: u64,
 ) {
-    let mut filters: HashMap<String, Vec<String>> = HashMap::new();
-    filters.insert(
-        "status".to_string(),
-        vec![DeploymentStatus::Running.to_string()],
-    );
+    let filter = deployments::DeploymentFilter {
+        statuses: Some(vec![DeploymentStatus::Running]),
+        ..Default::default()
+    };
 
-    let active = match deployments::find_all(pool, filters).await {
+    let active = match deployments::find_all(pool, &filter).await {
         Ok(d) => d,
         Err(e) => {
             warn!("stats cache: listing active deployments failed: {}", e);
@@ -226,6 +224,7 @@ fn total(values: impl Iterator<Item = u64>) -> u64 {
 mod tests {
     use super::*;
     use crate::api::dto::stats::{DiskIoStats, MemoryStats, NetworkStats, PidStats};
+    use std::collections::HashMap;
 
     fn instance(cpu: f64, mem: u64, rx: u64) -> InstanceStatsOutput {
         InstanceStatsOutput {

@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use http::request::Parts;
 
-use crate::api::auth::{Auth, filter_by_namespace};
+use crate::api::auth::{Auth, filter_by_namespace, namespace_scope};
 use crate::api::dto::deployment::{DeploymentInstance, DeploymentOutput};
 use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::{Db, RuntimeMap};
@@ -85,7 +85,7 @@ where
     tag = "deployments",
     params(
         ("namespace" = Option<Vec<String>>, Query, description = "Only these namespaces. Repeat it, or use `namespace[]`"),
-        ("status" = Option<Vec<crate::models::deployments::DeploymentStatus>>, Query, description = "Only these statuses. Repeat it for any of several"),
+        ("status" = Option<Vec<crate::models::deployments::DeploymentStatus>>, Query, description = "Only these statuses. Repeat it for any of several. Without it, every status but `deleted`"),
         ("reason" = Option<Vec<crate::models::deployments::Reason>>, Query, description = "Only these failure reasons. Repeat it for any of several"),
         ("kind" = Option<Vec<crate::api::action::deployment::create::DeploymentKind>>, Query, description = "Only these kinds"),
         ("label" = Option<Vec<String>>, Query, description = "`key=value`, or `key` for any value; a deployment must match every one, so repeating it narrows the list"),
@@ -108,39 +108,19 @@ pub(crate) async fn list(
     // namespace-scoped PAT never sees deployments outside its namespaces.
     let mut deployments: Vec<DeploymentOutput> = Vec::new();
 
-    let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+    // The token's namespace boundary goes into the query, so the database
+    // never reads another namespace's deployments; `filter_by_namespace`
+    // below stays as a second guard. Without a `status`, deleted deployments
+    // are left out: they are on their way out, and `status=deleted` lists them.
+    let filter = deployments::DeploymentFilter {
+        namespaces: namespace_scope(&auth.source, query_parameters.namespaces),
+        hide_deleted: query_parameters.status.is_empty(),
+        statuses: (!query_parameters.status.is_empty()).then_some(query_parameters.status),
+        reasons: (!query_parameters.reason.is_empty()).then_some(query_parameters.reason),
+        kinds: (!query_parameters.kind.is_empty()).then_some(query_parameters.kind),
+    };
 
-    if !query_parameters.namespaces.is_empty() {
-        filters.insert(String::from("namespace"), query_parameters.namespaces);
-    }
-
-    if !query_parameters.status.is_empty() {
-        filters.insert(
-            String::from("status"),
-            query_parameters
-                .status
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        );
-    }
-
-    if !query_parameters.reason.is_empty() {
-        filters.insert(
-            String::from("reason"),
-            query_parameters
-                .reason
-                .iter()
-                .map(|r| r.to_string())
-                .collect(),
-        );
-    }
-
-    if !query_parameters.kind.is_empty() {
-        filters.insert(String::from("kind"), query_parameters.kind);
-    }
-
-    let list_deployments = match deployments::find_all(&pool, filters).await {
+    let list_deployments = match deployments::find_all(&pool, &filter).await {
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list deployments: {}", e);
@@ -333,6 +313,16 @@ mod filter_tests {
             id: "f-b-web",
             namespace: "flt-b",
             status: "running",
+            kind: "worker",
+            reason: None,
+            labels: r#"{"tier":"web","env":"staging"}"#,
+        },
+        // Deleted: left out unless a `status` asks for it, so every test that
+        // does not would see it if it leaked.
+        Seed {
+            id: "f-b-gone",
+            namespace: "flt-b",
+            status: "deleted",
             kind: "worker",
             reason: None,
             labels: r#"{"tier":"web","env":"staging"}"#,
@@ -545,6 +535,26 @@ mod filter_tests {
                 .await
                 .assert_status_ok();
         }
+    }
+
+    #[tokio::test]
+    async fn deleted_deployments_are_left_out_without_a_status() {
+        let app = seeded_admin().await;
+        assert_eq!(
+            ids(&app, "namespace=flt-b").await,
+            set(&["f-b-web", "f-b-pull"])
+        );
+        assert!(!ids(&app, "").await.contains("f-b-gone"));
+    }
+
+    #[tokio::test]
+    async fn status_deleted_lists_deleted_deployments() {
+        let app = seeded_admin().await;
+        assert_eq!(ids(&app, "status=deleted").await, set(&["f-b-gone"]));
+        assert_eq!(
+            ids(&app, "namespace=flt-b&status=deleted&status=running").await,
+            set(&["f-b-web", "f-b-gone"])
+        );
     }
 
     // --- Refused filters ---------------------------------------------------

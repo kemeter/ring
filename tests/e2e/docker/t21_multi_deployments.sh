@@ -55,14 +55,15 @@ for name in alpha beta gamma; do
 done
 log "all three deployments are running with one container each"
 
-# Cleanup
+# Cleanup. Keep the ids: once deleted, a deployment leaves the listing.
+ids=()
 for name in alpha beta gamma; do
   id=$(get_deployment_id "ring-e2e" "$name")
+  ids+=("$id")
   "$RING_BIN" deployment delete "$id"
 done
-for name in alpha beta gamma; do
-  id=$(get_deployment_id "ring-e2e" "$name" 2>/dev/null || true)
-  [ -n "$id" ] && wait_docker_container_gone "$id" 30 || true
+for id in "${ids[@]}"; do
+  wait_docker_container_gone "$id" 30
 done
 
 log "== T21: PASS =="

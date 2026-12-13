@@ -673,7 +673,7 @@ async fn published_port_conflicts(pool: &Db, input: &DeploymentInput) -> Violati
     if input.ports.is_empty() {
         return errors;
     }
-    let active = match deployments::find_all(pool, HashMap::new()).await {
+    let active = match deployments::find_all(pool, &Default::default()).await {
         Ok(all) => all,
         Err(e) => {
             error!("Failed to load deployments to check published ports: {}", e);
@@ -724,7 +724,7 @@ async fn persistent_disk_conflicts(
     let persistent =
         |config: &Option<DeploymentConfig>| config.as_ref().is_some_and(|c| c.persistent_disk);
     let input_persistent = persistent(&input.config);
-    let active = match deployments::find_all(pool, HashMap::new()).await {
+    let active = match deployments::find_all(pool, &Default::default()).await {
         Ok(all) => all,
         Err(e) => {
             error!(

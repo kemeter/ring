@@ -195,8 +195,8 @@ ring deployment list [OPTIONS]
 
 **Options:**
 
-- `-n` / `--namespace <NAMESPACE>`: filter by namespace
-- `-s` / `--status <STATUS>`: filter by status (repeatable). Values: `pending`, `progressing`, `running`, `backing_off`, `completed`, `failed`, `deleted` (see [Deployment statuses and reasons](/documentation/concepts/deployment-status-lifecycle))
+- `-n` / `--namespace <NAMESPACE>`: filter by namespace (repeatable)
+- `-s` / `--status <STATUS>`: filter by status (repeatable). Without it, `deleted` deployments are left out. Values: `pending`, `progressing`, `running`, `backing_off`, `completed`, `failed`, `deleted` (see [Deployment statuses and reasons](/documentation/concepts/deployment-status-lifecycle))
 - `--reason <REASON>`: filter by reason (repeatable). Values: `crash_loop`, `run_failed`, `image_pull`, `spec_rejected`, `config_missing`, `insufficient_resources`, `network`, `file_system`, `readiness_timeout`, `error`
 - `--type <TYPE>`: filter by deployment kind: `worker` or `job`
 - `-l` / `--label <SELECTOR>`: filter by label, `key=value` or just `key` (repeatable; a deployment must match **all** selectors). Works the same across runtimes (Docker and Cloud Hypervisor) since labels are matched on Ring's stored metadata.

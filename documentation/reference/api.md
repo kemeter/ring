@@ -154,7 +154,7 @@ List deployments.
 **Query parameters:**
 
 - `namespace` or `namespace[]`: filter by one or more namespaces
-- `status` or `status[]`: filter by one or more statuses (values below)
+- `status` or `status[]`: filter by one or more statuses (values below). Without it, `deleted` deployments are left out; `status=deleted` lists them
 - `reason` or `reason[]`: filter by one or more failure reasons (values below)
 - `kind` or `kind[]`: filter by `worker` or `job` (the CLI flag `--type` maps to this)
 - `label` or `label[]`: `key=value` (percent-encode the `=`), or `key` for any value; a deployment must match every selector

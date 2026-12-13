@@ -1018,15 +1018,35 @@ const SELECT_COLUMNS: &str = "
     waiting_reason, waiting_message
 ";
 
-const ALLOWED_FILTER_COLUMNS: &[&str] = &["namespace", "status", "reason", "kind"];
+/// Which deployments [`find_all`] returns. A field left `None` puts no
+/// constraint; `Some` keeps the deployments matching one of its values, so an
+/// empty list keeps none. The default returns every deployment, deleted ones
+/// included.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeploymentFilter {
+    pub(crate) namespaces: Option<Vec<String>>,
+    pub(crate) statuses: Option<Vec<DeploymentStatus>>,
+    pub(crate) reasons: Option<Vec<Reason>>,
+    pub(crate) kinds: Option<Vec<String>>,
+    /// Leave out deleted deployments. Unlike a list of every other status,
+    /// this keeps a row whose stored status this build does not know, which
+    /// reads as `progressing`.
+    pub(crate) hide_deleted: bool,
+}
 
 pub(crate) async fn find_all(
     pool: &SqlitePool,
-    filters: HashMap<String, Vec<String>>,
+    filter: &DeploymentFilter,
 ) -> Result<Vec<Deployment>, sqlx::Error> {
-    let base_query = format!("SELECT {} FROM deployment", SELECT_COLUMNS);
-    let (query, values) =
-        crate::models::query::build_filtered_query(&base_query, &filters, ALLOWED_FILTER_COLUMNS);
+    let mut conditions = crate::models::query::Conditions::new();
+    conditions.any_of("namespace", filter.namespaces.as_deref());
+    conditions.any_of("status", filter.statuses.as_deref());
+    conditions.any_of("reason", filter.reasons.as_deref());
+    conditions.any_of("kind", filter.kinds.as_deref());
+    if filter.hide_deleted {
+        conditions.none_of("status", &[DeploymentStatus::Deleted]);
+    }
+    let query = conditions.apply(&format!("SELECT {} FROM deployment", SELECT_COLUMNS));
     // Oldest first, stated rather than left to the query planner. The scheduler
     // reconciles deployments in the order returned here, and a replaced
     // deployment must have its containers removed before its successor's are
@@ -1037,7 +1057,7 @@ pub(crate) async fn find_all(
     let query = format!("{query} ORDER BY rowid");
 
     let mut q = sqlx::query_as::<_, DeploymentRow>(sqlx::AssertSqlSafe(query));
-    for val in &values {
+    for val in conditions.values() {
         q = q.bind(val);
     }
 
@@ -1866,6 +1886,142 @@ mod tests {
         );
     }
 
+    async fn ids_of(pool: &SqlitePool, filter: &DeploymentFilter) -> Vec<String> {
+        find_all(pool, filter)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Two deployments in `a` (one deleted, one running, failing on a crash
+    /// loop) and a running job in `b`.
+    async fn filter_fixture() -> SqlitePool {
+        let pool = test_pool().await;
+        let mut gone = worker("a-gone", 0);
+        gone.namespace = "a".to_string();
+        gone.name = "gone".to_string();
+        gone.set_status(DeploymentStatus::Deleted);
+        create(&pool, &gone).await.unwrap();
+
+        let mut web = worker("a-web", 0);
+        web.namespace = "a".to_string();
+        web.name = "web".to_string();
+        web.set_status(DeploymentStatus::Running);
+        create(&pool, &web).await.unwrap();
+        sqlx::query("UPDATE deployment SET reason = 'crash_loop' WHERE id = 'a-web'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut job = worker("b-job", 0);
+        job.namespace = "b".to_string();
+        job.name = "job".to_string();
+        job.kind = "job".to_string();
+        job.set_status(DeploymentStatus::Running);
+        create(&pool, &job).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn the_default_filter_returns_every_deployment_deleted_included() {
+        let pool = filter_fixture().await;
+        assert_eq!(
+            ids_of(&pool, &DeploymentFilter::default()).await,
+            ["a-gone", "a-web", "b-job"]
+        );
+    }
+
+    #[tokio::test]
+    async fn hide_deleted_keeps_every_other_row_even_an_unknown_status() {
+        let pool = filter_fixture().await;
+        sqlx::query("UPDATE deployment SET status = 'from_the_future' WHERE id = 'b-job'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let filter = DeploymentFilter {
+            hide_deleted: true,
+            ..Default::default()
+        };
+        assert_eq!(ids_of(&pool, &filter).await, ["a-web", "b-job"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_filter_returns_no_deployment_rather_than_all() {
+        let pool = filter_fixture().await;
+        for filter in [
+            DeploymentFilter {
+                namespaces: Some(vec![]),
+                ..Default::default()
+            },
+            DeploymentFilter {
+                statuses: Some(vec![]),
+                ..Default::default()
+            },
+            DeploymentFilter {
+                reasons: Some(vec![]),
+                ..Default::default()
+            },
+            DeploymentFilter {
+                kinds: Some(vec![]),
+                ..Default::default()
+            },
+        ] {
+            assert!(ids_of(&pool, &filter).await.is_empty(), "{filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_field_filters_its_column_and_they_combine() {
+        let pool = filter_fixture().await;
+        assert_eq!(
+            ids_of(
+                &pool,
+                &DeploymentFilter {
+                    namespaces: Some(vec!["a".into()]),
+                    ..Default::default()
+                }
+            )
+            .await,
+            ["a-gone", "a-web"]
+        );
+        assert_eq!(
+            ids_of(
+                &pool,
+                &DeploymentFilter {
+                    reasons: Some(vec![Reason::CrashLoop]),
+                    ..Default::default()
+                }
+            )
+            .await,
+            ["a-web"]
+        );
+        assert_eq!(
+            ids_of(
+                &pool,
+                &DeploymentFilter {
+                    kinds: Some(vec!["job".into()]),
+                    ..Default::default()
+                }
+            )
+            .await,
+            ["b-job"]
+        );
+        assert_eq!(
+            ids_of(
+                &pool,
+                &DeploymentFilter {
+                    namespaces: Some(vec!["a".into(), "b".into()]),
+                    statuses: Some(vec![DeploymentStatus::Running]),
+                    ..Default::default()
+                }
+            )
+            .await,
+            ["a-web", "b-job"]
+        );
+    }
+
     /// A replaced deployment is `deleted`, its successor `progressing`. An
     /// index on `status` makes the planner walk rows in status order, which puts
     /// the successor first; the explicit order must win over it.
@@ -1887,16 +2043,16 @@ mod tests {
         successor.set_status(DeploymentStatus::Progressing);
         create(&pool, &successor).await.unwrap();
 
-        let mut filters = HashMap::new();
-        filters.insert(
-            "status".to_string(),
-            DeploymentStatus::all()
-                .into_iter()
-                .filter(|p| p.is_reconciled())
-                .map(|p| p.to_string())
-                .collect(),
-        );
-        let ids: Vec<String> = find_all(&pool, filters)
+        let filter = DeploymentFilter {
+            statuses: Some(
+                DeploymentStatus::all()
+                    .into_iter()
+                    .filter(|p| p.is_reconciled())
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let ids: Vec<String> = find_all(&pool, &filter)
             .await
             .unwrap()
             .into_iter()

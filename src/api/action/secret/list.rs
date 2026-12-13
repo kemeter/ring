@@ -1,4 +1,4 @@
-use crate::api::auth::{Auth, filter_by_namespace};
+use crate::api::auth::{Auth, filter_by_namespace, namespace_scope};
 use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::Db;
 use crate::api::validation::problem_response;
@@ -9,7 +9,6 @@ use axum::{Json, response::IntoResponse};
 use http::StatusCode;
 use http::request::Parts;
 use serde::Serialize;
-use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub(crate) struct QueryParameters {
@@ -59,17 +58,14 @@ pub(crate) async fn list(
     State(pool): State<Db>,
     auth: Auth,
 ) -> Response {
-    // Scope (`secrets:read`) is enforced centrally. The `?namespace=` filter is
-    // a caller convenience, not a security boundary: a namespace-scoped PAT
-    // must never see other namespaces' secrets even if it omits the filter, so
-    // the result set is filtered through the token's namespace boundary below.
-    let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+    // Scope (`secrets:read`) is enforced centrally. The token's namespace boundary
+    // goes into the query, so the database never reads another namespace's
+    // secrets; `filter_by_namespace` below stays as a second guard.
+    let filter = SecretModel::SecretFilter {
+        namespaces: namespace_scope(&auth.source, query_parameters.namespaces),
+    };
 
-    if !query_parameters.namespaces.is_empty() {
-        filters.insert(String::from("namespace"), query_parameters.namespaces);
-    }
-
-    let secrets = match SecretModel::find_all(&pool, filters).await {
+    let secrets = match SecretModel::list(&pool, &filter).await {
         Ok(list) => list,
         Err(e) => {
             error!("Failed to list secrets: {}", e);

@@ -40,7 +40,9 @@ test('creates a deployment, tails its logs, runs a command in it and deletes it'
     .getByRole('button', { name: 'Delete' })
     .click();
   await expect(page).toHaveURL(/\/deployments$/);
-  await expect(
-    page.getByRole('row', { name: new RegExp(`${namespace}.*ticker.*deleted`) })
-  ).toBeVisible();
+  // A deleted deployment leaves the listing, which shows `deleted` ones only
+  // when that status is picked. Wait for the list to load first, so an empty
+  // page before the first response does not pass for it.
+  await expect(page.getByText(/^updated /)).toBeVisible();
+  await expect(page.getByRole('row', { name: new RegExp(`${namespace}.*ticker`) })).toHaveCount(0);
 });

@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { listDeployments, type Deployment } from '#lib/api.ts';
+  import { DEPLOYMENT_STATUSES, listDeployments, type Deployment } from '#lib/api.ts';
   import { hasSession } from '#lib/auth.ts';
   import { statusKind, statusLabel, statusMessage } from '#lib/status.ts';
   import { formatDate, timeAgo } from '#lib/utils.ts';
@@ -55,6 +55,7 @@
     statusFilter = '';
     searchQuery = '';
     syncUrl();
+    void refresh();
   }
 
   // Distinct values, derived from the current dataset, used to populate
@@ -63,7 +64,9 @@
     Array.from(new Set(items.map((d) => d.namespace))).sort()
   );
   let allRuntimes = $derived(Array.from(new Set(items.map((d) => d.runtime))).sort());
-  let allStatuses = $derived(Array.from(new Set(items.map((d) => d.status))).sort());
+  // Every status, not only those in view: `deleted` deployments are fetched
+  // only when that status is picked, so they never show up on their own.
+  const allStatuses = DEPLOYMENT_STATUSES;
 
   let visible = $derived(
     items.filter((d) => {
@@ -88,15 +91,30 @@
     Boolean(namespaceFilter || runtimeFilter || statusFilter || searchQuery)
   );
 
+  // Each fetch is numbered, and only the latest one may land: a poll started
+  // before the status filter changed would otherwise overwrite the list with
+  // deployments of the previous filter.
+  let fetchSeq = 0;
+
   async function refresh() {
+    const seq = ++fetchSeq;
     try {
-      items = await listDeployments();
+      const fetched = await listDeployments(statusFilter || undefined);
+      if (seq !== fetchSeq) {
+        return;
+      }
+      items = fetched;
       errorMsg = null;
     } catch (e) {
+      if (seq !== fetchSeq) {
+        return;
+      }
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
-      loading = false;
-      lastFetch = new Date();
+      if (seq === fetchSeq) {
+        loading = false;
+        lastFetch = new Date();
+      }
     }
   }
 
@@ -190,8 +208,14 @@
     </select>
   </div>
   <div class="filter">
-    <select bind:value={statusFilter} onchange={syncUrl}>
-      <option value="">All statuses</option>
+    <select
+      bind:value={statusFilter}
+      onchange={() => {
+        syncUrl();
+        void refresh();
+      }}
+    >
+      <option value="">All statuses but deleted</option>
       {#each allStatuses as status}
         <option value={status}>{status}</option>
       {/each}
