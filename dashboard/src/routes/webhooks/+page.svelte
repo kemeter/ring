@@ -3,11 +3,11 @@
   import CreatePanel from '#lib/CreatePanel.svelte';
   import OneTimeValue from '#lib/OneTimeValue.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
   import {
     WEBHOOK_EVENTS,
     createWebhook,
     deleteWebhook,
-    listWebhooks,
     type Webhook
   } from '#lib/api.ts';
   import { formatDate } from '#lib/utils.ts';
@@ -20,7 +20,6 @@
     { label: '' }
   ];
 
-  let table: ResourceTable<Webhook> | undefined = $state();
   let creating = $state(false);
   let form = $state({ url: '', events: [] as string[], secret: '' });
   /** The signing secret of the webhook just created, shown once. */
@@ -34,21 +33,20 @@
     });
     revealed = created.secret;
     form = { url: '', events: [], secret: '' };
-    await table?.refresh();
+    await invalidate(keys.webhooks);
   }
 
   async function revoke(w: Webhook) {
     await deleteWebhook(w.id);
-    await table?.refresh();
+    await invalidate(keys.webhooks);
   }
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Webhooks"
   subtitle="HTTP endpoints notified when deployment events occur"
   {columns}
-  load={listWebhooks}
+  query={queries.webhooks()}
   key={(w: Webhook) => w.id}
 >
   {#snippet actions()}

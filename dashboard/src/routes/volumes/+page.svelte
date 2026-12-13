@@ -2,10 +2,10 @@
   import CreatePanel from '#lib/CreatePanel.svelte';
   import GuardedDelete from '#lib/GuardedDelete.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
-  import { createVolume, deleteVolume, listVolumes, type Volume } from '#lib/api.ts';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
+  import { createVolume, deleteVolume, type Volume } from '#lib/api.ts';
   import { formatBytes, formatDate } from '#lib/utils.ts';
 
-  let table: ResourceTable<Volume> | undefined = $state();
   let creating = $state(false);
   let form = $state({
     namespace: 'default',
@@ -22,12 +22,12 @@
       size: form.sizeMib ? Math.round(form.sizeMib * 1024 * 1024) : undefined
     });
     form = { ...form, name: '', sizeMib: null };
-    await table?.refresh();
+    await invalidate(keys.volumes);
   }
 
   async function remove(v: Volume, force: boolean) {
     await deleteVolume(v.id, force);
-    await table?.refresh();
+    await invalidate(keys.volumes);
   }
 
   const columns = [
@@ -52,11 +52,10 @@
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Volumes"
   subtitle="Persistent storage attached to deployments, scoped per namespace"
   {columns}
-  load={() => listVolumes()}
+  query={queries.volumes()}
   key={(v: Volume) => v.id}
   namespaceOf={(v: Volume) => v.namespace}
 >

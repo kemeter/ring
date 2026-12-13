@@ -1,8 +1,9 @@
 <script lang="ts">
   import CreatePanel from '#lib/CreatePanel.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
   import GuardedDelete from '#lib/GuardedDelete.svelte';
-  import { createSecret, deleteSecret, listSecrets, type Secret } from '#lib/api.ts';
+  import { createSecret, deleteSecret, type Secret } from '#lib/api.ts';
   import { formatDate } from '#lib/utils.ts';
 
   const columns = [
@@ -13,27 +14,25 @@
     { label: '' }
   ];
 
-  let table: ResourceTable<Secret> | undefined = $state();
   let creating = $state(false);
   let form = $state({ namespace: 'default', name: '', value: '' });
   async function create() {
     await createSecret(form);
     form = { namespace: form.namespace, name: '', value: '' };
-    await table?.refresh();
+    await invalidate(keys.secrets);
   }
 
   async function remove(secret: Secret, force: boolean) {
     await deleteSecret(secret.id, force);
-    await table?.refresh();
+    await invalidate(keys.secrets);
   }
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Secrets"
   subtitle="AES-256-GCM encrypted values, scoped per namespace"
   {columns}
-  load={listSecrets}
+  query={queries.secrets()}
   key={(s: Secret) => s.id}
   namespaceOf={(s: Secret) => s.namespace}
 >

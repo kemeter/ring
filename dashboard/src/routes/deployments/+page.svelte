@@ -1,17 +1,12 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { onMount } from 'svelte';
+  import { createQuery } from '@tanstack/svelte-query';
   import { page } from '$app/state';
-  import { DEPLOYMENT_STATUSES, listDeployments, type Deployment } from '#lib/api.ts';
-  import { hasSession } from '#lib/auth.ts';
+  import { DEPLOYMENT_STATUSES } from '#lib/api.ts';
+  import { errorText, queries } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
   import { statusKind, statusLabel, statusMessage } from '#lib/status.ts';
-  import { formatDate, timeAgo } from '#lib/utils.ts';
-
-  let items = $state<Deployment[]>([]);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
+  import { formatDate } from '#lib/utils.ts';
 
   // Filters are mirrored to the URL so a filtered view is shareable and
   // a back-button restores the state. Empty string means "no filter".
@@ -19,6 +14,14 @@
   let runtimeFilter = $state('');
   let statusFilter = $state('');
   let searchQuery = $state('');
+
+  // The status filter is the server's: without it the API leaves out
+  // `deleted` deployments. Each status is its own query key, so a poll of the
+  // previous filter can never land on the list of the new one.
+  const query = createQuery(() => queries.deployments(statusFilter || undefined));
+  let items = $derived(query.data ?? []);
+  let loading = $derived(query.isPending);
+  let errorMsg = $derived(errorText(query.error));
 
   // One-shot read of the URL on mount; subsequent changes are pushed back
   // by `syncUrl()` below.
@@ -55,7 +58,6 @@
     statusFilter = '';
     searchQuery = '';
     syncUrl();
-    void refresh();
   }
 
   // Distinct values, derived from the current dataset, used to populate
@@ -91,48 +93,7 @@
     Boolean(namespaceFilter || runtimeFilter || statusFilter || searchQuery)
   );
 
-  // Each fetch is numbered, and only the latest one may land: a poll started
-  // before the status filter changed would otherwise overwrite the list with
-  // deployments of the previous filter.
-  let fetchSeq = 0;
-
-  async function refresh() {
-    const seq = ++fetchSeq;
-    try {
-      const fetched = await listDeployments(statusFilter || undefined);
-      if (seq !== fetchSeq) {
-        return;
-      }
-      items = fetched;
-      errorMsg = null;
-    } catch (e) {
-      if (seq !== fetchSeq) {
-        return;
-      }
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      if (seq === fetchSeq) {
-        loading = false;
-        lastFetch = new Date();
-      }
-    }
-  }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    loadFiltersFromUrl(page.url);
-    void refresh();
-    poll = setInterval(() => void refresh(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
+  onMount(() => loadFiltersFromUrl(page.url));
 
   let runningCount = $derived(visible.filter((d) => d.status === 'running').length);
   let totalReplicas = $derived(visible.reduce((acc, d) => acc + (d.replicas ?? 0), 0));
@@ -159,12 +120,7 @@
     </p>
   </div>
   <div class="header-actions">
-    {#if lastFetch}
-      <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-    {/if}
-    <button class="btn-secondary" onclick={refresh} disabled={loading}>
-      {loading ? 'loading…' : 'Refresh'}
-    </button>
+    <RefreshControl updatedAt={query.dataUpdatedAt} pending={loading} refresh={query.refetch} />
     <a class="btn-primary" href="/deployments/new">New deployment</a>
   </div>
 </header>
@@ -208,13 +164,7 @@
     </select>
   </div>
   <div class="filter">
-    <select
-      bind:value={statusFilter}
-      onchange={() => {
-        syncUrl();
-        void refresh();
-      }}
-    >
+    <select bind:value={statusFilter} onchange={syncUrl}>
       <option value="">All statuses but deleted</option>
       {#each allStatuses as status}
         <option value={status}>{status}</option>

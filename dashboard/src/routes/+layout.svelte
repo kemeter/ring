@@ -3,13 +3,16 @@
   import { page } from '$app/state';
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { getCurrentUser, logout as apiLogout, type CurrentUser } from '#lib/api.ts';
+  import { createQuery, setQueryClientContext } from '@tanstack/svelte-query';
+  import { logout as apiLogout } from '#lib/api.ts';
   import { clearToken, hasSession, isLocalMode } from '#lib/auth.ts';
+  import { queries, queryClient } from '#lib/queries.ts';
   import { applyTheme, loadTheme, saveTheme, type Theme } from '#lib/theme.ts';
 
   let { children } = $props();
-  let currentUser = $state<CurrentUser | null>(null);
   let theme = $state<Theme>('dark');
+
+  setQueryClientContext(queryClient);
 
   function toggleTheme() {
     theme = theme === 'dark' ? 'light' : 'dark';
@@ -45,27 +48,31 @@
   // Under `ring dashboard` the session is the CLI's: nothing to sign out of.
   const localMode = isLocalMode();
 
-  onMount(async () => {
+  // Pages only render once a session exists, so none of them has to guard
+  // itself; a 401 later on is handled by the interceptor in api.ts.
+  let signedIn = $derived(!onLoginPage && hasSession());
+
+  $effect(() => {
+    if (!onLoginPage && !hasSession()) {
+      goto('/login');
+    }
+  });
+
+  // Auth interceptor in api.ts handles 401 → redirect. For other errors the
+  // user identity stays blank and the rest of the dashboard still loads.
+  const me = createQuery(() => ({ ...queries.me(), enabled: signedIn }));
+  let currentUser = $derived(me.data ?? null);
+
+  onMount(() => {
     // Apply the persisted (or system-preferred) theme as early as possible so
     // the dashboard doesn't briefly flash the opposite palette.
     theme = loadTheme();
     applyTheme(theme);
 
-    if (onLoginPage) {
-      return;
-    }
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    try {
-      currentUser = await getCurrentUser();
-    } catch {
-      // Auth interceptor in api.ts handles 401 → redirect. For other
-      // errors we just keep the user identity blank — the rest of the
-      // dashboard still loads.
-      currentUser = null;
-    }
+    // Starts the focus and online listeners: polling pauses in a hidden tab
+    // and every query on screen refetches when it comes back.
+    queryClient.mount();
+    return () => queryClient.unmount();
   });
 
   async function logout() {
@@ -73,13 +80,15 @@
     // then drop it locally and leave for the login page.
     await apiLogout();
     clearToken();
+    // The next user must not see this one's cached lists.
+    queryClient.clear();
     goto('/login');
   }
 </script>
 
 {#if onLoginPage}
   {@render children()}
-{:else}
+{:else if signedIn}
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">

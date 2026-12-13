@@ -3,11 +3,11 @@
   import ConfirmAction from '#lib/ConfirmAction.svelte';
   import CreatePanel from '#lib/CreatePanel.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
-  import { createConfig, deleteConfig, listConfigs, updateConfig, type Config } from '#lib/api.ts';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
+  import { createConfig, deleteConfig, updateConfig, type Config } from '#lib/api.ts';
   import { formatDate } from '#lib/utils.ts';
 
   let expanded = $state<Set<string>>(new Set());
-  let table: ResourceTable<Config> | undefined = $state();
   let creating = $state(false);
   let form = $state({ namespace: 'default', name: '', data: '', labels: '' });
 
@@ -19,7 +19,7 @@
   async function create() {
     await createConfig({ ...form, labels: form.labels || undefined });
     form = { namespace: form.namespace, name: '', data: '', labels: '' };
-    await table?.refresh();
+    await invalidate(keys.configs);
   }
 
   function edit(c: Config) {
@@ -39,7 +39,7 @@
     try {
       await updateConfig(c.id, { name: c.name, data: draft.data, labels: draft.labels });
       delete drafts[c.id];
-      await table?.refresh();
+      await invalidate(keys.configs);
     } catch (e) {
       saveErrors[c.id] = e instanceof Error ? e.message : String(e);
     } finally {
@@ -49,7 +49,7 @@
 
   async function remove(c: Config) {
     await deleteConfig(c.id);
-    await table?.refresh();
+    await invalidate(keys.configs);
   }
 
   const columns = [
@@ -103,11 +103,10 @@
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Configs"
   subtitle="Free-form configuration blobs mounted into deployments"
   {columns}
-  load={listConfigs}
+  query={queries.configs()}
   key={(c: Config) => c.id}
   namespaceOf={(c: Config) => c.namespace}
 >

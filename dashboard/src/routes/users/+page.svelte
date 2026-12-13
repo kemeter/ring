@@ -2,11 +2,11 @@
   import ConfirmAction from '#lib/ConfirmAction.svelte';
   import CreatePanel from '#lib/CreatePanel.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
   import {
     USER_ROLES,
     createUser,
     deleteUser,
-    listUsers,
     setUserRole,
     type User
   } from '#lib/api.ts';
@@ -22,7 +22,6 @@
     { label: '' }
   ];
 
-  let table: ResourceTable<User> | undefined = $state();
   let creating = $state(false);
   let form = $state({ username: '', password: '' });
   /** Role picked in a row, waiting for confirmation. The list does not say
@@ -34,7 +33,7 @@
   async function create() {
     await createUser(form);
     form = { username: '', password: '' };
-    await table?.refresh();
+    await invalidate(keys.users);
   }
 
   async function applyRole(u: User, role: Role) {
@@ -45,16 +44,15 @@
 
   async function remove(u: User) {
     await deleteUser(u.id);
-    await table?.refresh();
+    await invalidate(keys.users);
   }
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Users"
   subtitle="Accounts that can authenticate against this Ring instance"
   {columns}
-  load={listUsers}
+  query={queries.users()}
   key={(u: User) => u.id}
 >
   {#snippet actions()}

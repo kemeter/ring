@@ -1,44 +1,15 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { createQuery } from '@tanstack/svelte-query';
   import { page } from '$app/state';
-  import { getNamespaceAudit, type AuditEntry } from '#lib/api.ts';
-  import { hasSession } from '#lib/auth.ts';
-  import { formatDate, timeAgo } from '#lib/utils.ts';
+  import { errorText, queries } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
+  import { formatDate } from '#lib/utils.ts';
 
   let name = $derived(page.params.name ?? '');
-  let entries = $state<AuditEntry[]>([]);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
-
-  async function refresh() {
-    try {
-      entries = await getNamespaceAudit(name);
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
-      lastFetch = new Date();
-    }
-  }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    void refresh();
-    poll = setInterval(() => void refresh(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
+  const query = createQuery(() => queries.namespaceAudit(name));
+  let entries = $derived(query.data ?? []);
+  let loading = $derived(query.isPending);
+  let errorMsg = $derived(errorText(query.error));
 
   function actionClass(action: string): string {
     if (action === 'delete') return 'warn';
@@ -53,13 +24,8 @@
     <p class="subtitle">Who changed what in this namespace</p>
   </div>
   <div class="header-actions">
-    {#if lastFetch}
-      <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-    {/if}
+    <RefreshControl updatedAt={query.dataUpdatedAt} pending={loading} refresh={query.refetch} />
     <a class="btn-secondary" href="/namespaces">Back</a>
-    <button class="btn-secondary" onclick={refresh} disabled={loading}>
-      {loading ? 'loading…' : 'Refresh'}
-    </button>
   </div>
 </header>
 

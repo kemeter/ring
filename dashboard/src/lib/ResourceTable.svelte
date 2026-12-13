@@ -1,34 +1,33 @@
-<script lang="ts" generics="T">
+<script lang="ts" generics="T, K extends readonly unknown[]">
   /**
    * The list-page shell shared by every resource listing: header with
    * refresh-meta, optional namespace filter, error / empty / table states,
-   * plus the load-and-poll lifecycle.
+   * plus the query that loads and polls the list.
    *
    * Pages own their columns and cells (via the `row` snippet) and nothing
    * else — everything that was duplicated verbatim across the secrets and
    * configs pages lives here instead.
    */
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount } from 'svelte';
   import type { Snippet } from 'svelte';
-  import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { hasSession } from '#lib/auth.ts';
-  import { timeAgo } from '#lib/utils.ts';
+  import { createQuery, type CreateQueryOptions } from '@tanstack/svelte-query';
+  import { errorText } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
 
   interface Props {
     title: string;
     subtitle: string;
     /** Column headers, in order. `align: 'right'` gets tabular numerals. */
     columns: Array<{ label: string; align?: 'right' }>;
-    /** Fetches the full list; re-run on refresh and on every poll tick. */
-    load: () => Promise<T[]>;
+    /** The query of the full list, from `queries` in `#lib/queries.ts`. A
+     *  mutation refreshes the table by invalidating its key. */
+    query: CreateQueryOptions<T[], Error, T[], K>;
     /** Stable key per item, for keyed `{#each}`. */
     key: (item: T) => string;
     /** Reads the namespace of an item. Omit for resources without one — the
      *  filter bar is then never rendered. */
     namespaceOf?: (item: T) => string;
-    /** Poll interval in ms; `0` disables polling. */
-    pollMs?: number;
     /** One `<tr>` per item. */
     row: Snippet<[T]>;
     /** Shown when the list comes back empty. */
@@ -43,34 +42,20 @@
     title,
     subtitle,
     columns,
-    load,
+    query,
     key,
     namespaceOf,
-    pollMs = 5000,
     row,
     empty,
     actions,
     toolbar
   }: Props = $props();
 
-  let items = $state<T[]>([]);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
+  const list = createQuery(() => query);
+  let items = $derived(list.data ?? []);
+  let loading = $derived(list.isPending);
+  let errorMsg = $derived(errorText(list.error));
   let nsFilter = $state<string>('');
-  let poll: ReturnType<typeof setInterval> | null = null;
-
-  export async function refresh(): Promise<void> {
-    try {
-      items = await load();
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
-      lastFetch = new Date();
-    }
-  }
 
   function syncUrl(): void {
     const params = new URLSearchParams();
@@ -82,21 +67,7 @@
   }
 
   onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
     nsFilter = page.url.searchParams.get('namespace') ?? '';
-    void refresh();
-    if (pollMs > 0) {
-      poll = setInterval(() => void refresh(), pollMs);
-    }
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
   });
 
   function countIn(ns: string): number {
@@ -121,12 +92,11 @@
     <p class="subtitle">{subtitle}</p>
   </div>
   <div class="header-actions">
-    {#if lastFetch}
-      <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-    {/if}
-    <button class="btn-secondary" onclick={refresh} disabled={loading}>
-      {loading ? 'loading…' : 'Refresh'}
-    </button>
+    <RefreshControl
+      updatedAt={list.dataUpdatedAt}
+      pending={list.isPending}
+      refresh={list.refetch}
+    />
     {@render actions?.()}
   </div>
 </header>

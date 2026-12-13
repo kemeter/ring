@@ -1,29 +1,28 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
-  import {
-    getNode,
-    listConfigs,
-    listDeployments,
-    listNamespaces,
-    listSecrets,
-    type Deployment,
-    type NodeInfo
-  } from '#lib/api.ts';
-  import { hasSession } from '#lib/auth.ts';
+  import { createQuery, useIsFetching } from '@tanstack/svelte-query';
+  import { errorText, queries } from '#lib/queries.ts';
   import { statusKind, statusLabel } from '#lib/status.ts';
   import { timeAgo } from '#lib/utils.ts';
 
-  let deployments = $state<Deployment[]>([]);
-  let namespaceCount = $state(0);
-  let secretCount = $state(0);
-  let configCount = $state(0);
-  let node = $state<NodeInfo | null>(null);
-  let firstLoad = $state(true);
-  let refreshing = $state(false);
-  let errorMsg = $state<string | null>(null);
-  let lastRefresh = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
+  // Each source degrades independently: only a failing deployments list shows
+  // an error, the other cards keep their last count or fall back to zero.
+  const depQuery = createQuery(() => queries.deployments());
+  const nsQuery = createQuery(queries.namespaces);
+  const secretsQuery = createQuery(queries.secrets);
+  const configsQuery = createQuery(queries.configs);
+  const nodeQuery = createQuery(queries.node);
+  const fetching = useIsFetching();
+
+  let deployments = $derived(depQuery.data ?? []);
+  let namespaceCount = $derived(nsQuery.data?.length ?? 0);
+  let secretCount = $derived(secretsQuery.data?.length ?? 0);
+  let configCount = $derived(configsQuery.data?.length ?? 0);
+  // An unreachable node must not keep showing "online" with its last numbers.
+  let node = $derived(nodeQuery.isError ? null : (nodeQuery.data ?? null));
+  let firstLoad = $derived(depQuery.isPending);
+  let refreshing = $derived(fetching.current > 0);
+  let errorMsg = $derived(errorText(depQuery.error));
+  let lastRefresh = $derived(depQuery.dataUpdatedAt ? new Date(depQuery.dataUpdatedAt) : null);
 
   let running = $derived(deployments.filter((d) => d.status === 'running').length);
   let failing = $derived(deployments.filter((d) => statusKind(d.status) === 'danger').length);
@@ -47,48 +46,6 @@
       ? ((node.memory_total - node.memory_available) / node.memory_total) * 100
       : 0
   );
-
-  async function load() {
-    refreshing = true;
-    try {
-      // Each source degrades independently: a single failing call shouldn't
-      // blank the whole overview.
-      const [deps, ns, secrets, configs, nodeInfo] = await Promise.all([
-        listDeployments(),
-        listNamespaces().catch(() => null),
-        listSecrets().catch(() => null),
-        listConfigs().catch(() => null),
-        getNode().catch(() => null)
-      ]);
-      deployments = deps;
-      if (ns) namespaceCount = ns.length;
-      if (secrets) secretCount = secrets.length;
-      if (configs) configCount = configs.length;
-      node = nodeInfo;
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      firstLoad = false;
-      refreshing = false;
-      lastRefresh = new Date();
-    }
-  }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    void load();
-    poll = setInterval(() => void load(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
 </script>
 
 <svelte:head><title>Ring · Overview</title></svelte:head>

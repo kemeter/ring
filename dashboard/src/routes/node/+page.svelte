@@ -1,42 +1,11 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
-  import { getNode, type NodeInfo } from '#lib/api.ts';
-  import { hasSession } from '#lib/auth.ts';
-  import { timeAgo } from '#lib/utils.ts';
+  import { createQuery } from '@tanstack/svelte-query';
+  import { errorText, queries } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
 
-  let node = $state<NodeInfo | null>(null);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
-
-  async function refresh() {
-    try {
-      node = await getNode();
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
-      lastFetch = new Date();
-    }
-  }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    void refresh();
-    poll = setInterval(() => void refresh(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
+  const query = createQuery(queries.node);
+  let node = $derived(query.data ?? null);
+  let errorMsg = $derived(errorText(query.error));
 
   /** Memory percent used, guarding against a zero total. */
   let memUsedPercent = $derived(
@@ -51,16 +20,15 @@
 <header class="page-header">
   <h1>Node</h1>
   <div class="header-actions">
-    {#if lastFetch}
-      <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-    {/if}
-    <button class="btn-secondary" onclick={refresh} disabled={loading}>
-      {loading ? 'loading…' : 'Refresh'}
-    </button>
+    <RefreshControl
+      updatedAt={query.dataUpdatedAt}
+      pending={query.isPending}
+      refresh={query.refetch}
+    />
   </div>
 </header>
 
-{#if loading && !node}
+{#if query.isPending}
   <p class="muted">Loading…</p>
 {:else if errorMsg && !node}
   <div class="alert"><strong>error</strong> {errorMsg}</div>
@@ -119,10 +87,6 @@
     display: flex;
     align-items: center;
     gap: 0.75rem;
-  }
-  .refresh-meta {
-    color: var(--fg-3);
-    font-size: 0.78rem;
   }
 
   .grid {

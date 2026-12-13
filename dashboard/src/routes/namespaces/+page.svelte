@@ -1,35 +1,37 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
-  import { goto } from '$app/navigation';
+  import { createQuery } from '@tanstack/svelte-query';
   import ConfirmAction from '#lib/ConfirmAction.svelte';
   import CreatePanel from '#lib/CreatePanel.svelte';
   import {
     createNamespace,
     deleteNamespace,
-    listDeployments,
-    listNamespaces,
     setNamespaceSecurityLevel,
     SECURITY_LEVELS,
-    type Deployment,
-    type Namespace,
     type SecurityLevel
   } from '#lib/api.ts';
-  import { hasSession } from '#lib/auth.ts';
-  import { formatDate, timeAgo } from '#lib/utils.ts';
+  import { errorText, invalidate, keys, queries } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
+  import { formatDate } from '#lib/utils.ts';
 
-  let namespaces = $state<Namespace[]>([]);
-  let deployments = $state<Deployment[]>([]);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
+  const nsQuery = createQuery(queries.namespaces);
+  // Shared with the deployments page: the counts come from the same cache.
+  const depQuery = createQuery(() => queries.deployments());
+  let namespaces = $derived(nsQuery.data ?? []);
+  let deployments = $derived(depQuery.data ?? []);
+  let loading = $derived(nsQuery.isPending);
+  let errorMsg = $derived(errorText(nsQuery.error ?? depQuery.error));
+
+  function refresh() {
+    return Promise.all([nsQuery.refetch(), depQuery.refetch()]);
+  }
+
   let creating = $state(false);
   let newName = $state('');
 
   async function create() {
     await createNamespace(newName);
     newName = '';
-    await refresh();
+    await invalidate(keys.namespaces);
   }
 
   /** Level picked in a row, waiting for confirmation. */
@@ -38,44 +40,13 @@
   async function applyLevel(name: string, level: SecurityLevel) {
     await setNamespaceSecurityLevel(name, level);
     pickedLevel[name] = '';
-    await refresh();
+    await invalidate(keys.namespaces);
   }
 
   async function remove(name: string) {
     await deleteNamespace(name);
-    await refresh();
+    await invalidate(keys.namespaces);
   }
-
-  async function refresh() {
-    try {
-      // Fetch both in parallel so the deployment counts are consistent with
-      // the namespace list. Order matters less than the joint snapshot.
-      const [ns, dep] = await Promise.all([listNamespaces(), listDeployments()]);
-      namespaces = ns;
-      deployments = dep;
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
-      lastFetch = new Date();
-    }
-  }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    void refresh();
-    poll = setInterval(() => void refresh(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
 
   function deploymentCount(name: string): number {
     return deployments.filter((d) => d.namespace === name).length;
@@ -101,12 +72,7 @@
     <p class="subtitle">Logical groupings for deployments</p>
   </div>
   <div class="header-actions">
-    {#if lastFetch}
-      <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-    {/if}
-    <button class="btn-secondary" onclick={refresh} disabled={loading}>
-      {loading ? 'loading…' : 'Refresh'}
-    </button>
+    <RefreshControl updatedAt={nsQuery.dataUpdatedAt} pending={loading} {refresh} />
     <button class="btn-primary" type="button" onclick={() => (creating = true)}>New namespace</button>
   </div>
 </header>
