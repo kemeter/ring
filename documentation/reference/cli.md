@@ -591,7 +591,12 @@ ring config list [OPTIONS]
 
 ```bash
 ring config inspect <CONFIG_ID>
+ring config inspect <NAME> --namespace <NAMESPACE>
 ```
+
+**Options:**
+
+- `-n` / `--namespace <NAMESPACE>`: look the config up by its name in this namespace. When no config of the namespace has that name, it is taken as an id, and that config must be in this namespace, or it is reported as not found
 
 ### `ring config delete`
 
