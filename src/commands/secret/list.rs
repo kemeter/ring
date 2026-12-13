@@ -1,11 +1,12 @@
+use crate::cli::list_query;
 use crate::cli::problem_json::http_error_list;
 use crate::cli::style;
 use crate::config::auth::load_auth_config;
 use crate::config::config::Config;
 use crate::exit_code;
-use clap::Arg;
 use clap::ArgMatches;
 use clap::Command;
+use clap::{Arg, ArgAction};
 use cli_table::{Table, WithTitle};
 use serde::Deserialize;
 
@@ -14,7 +15,8 @@ pub(crate) fn command_config() -> Command {
         Arg::new("namespace")
             .short('n')
             .long("namespace")
-            .help("Filter by namespace"),
+            .action(ArgAction::Append)
+            .help("Only this namespace (repeatable; any of them)"),
     )
 }
 
@@ -41,6 +43,18 @@ struct SecretTableItem {
     updated_at: String,
 }
 
+/// The query parameter each argument fills.
+const QUERY: &[(&str, &str)] = &[("namespace", "namespace")];
+
+/// `GET /secrets` with the query of `args`, and the namespaces it asks for.
+fn list_request(
+    client: &reqwest::Client,
+    api_url: &str,
+    args: &ArgMatches,
+) -> (reqwest::RequestBuilder, String) {
+    list_query::request(client, &format!("{api_url}/secrets"), args, QUERY)
+}
+
 pub(crate) async fn execute(
     args: &ArgMatches,
     mut configuration: Config,
@@ -48,31 +62,8 @@ pub(crate) async fn execute(
 ) {
     let api_url = configuration.get_api_url();
     let auth_config = load_auth_config(configuration.name.clone());
-    let mut params: Vec<String> = Vec::new();
-
-    let mut ns_scope: Vec<String> = Vec::new();
-    if args.contains_id("namespace")
-        && let Some(namespaces) = args.get_many::<String>("namespace")
-    {
-        for namespace in namespaces {
-            params.push(format!("namespace[]={}", namespace));
-            ns_scope.push(namespace.clone());
-        }
-    }
-    let ns_label = if ns_scope.is_empty() {
-        "all".to_string()
-    } else {
-        ns_scope.join(",")
-    };
-
-    let query = if !params.is_empty() {
-        format!("{}/secrets?{}", api_url, params.join("&"))
-    } else {
-        format!("{}/secrets", api_url)
-    };
-
-    let request = client
-        .get(&query)
+    let (request, ns_label) = list_request(client, &api_url, args);
+    let request = request
         .header("Authorization", format!("Bearer {}", auth_config.token))
         .send()
         .await;
@@ -110,5 +101,38 @@ pub(crate) async fn execute(
             eprintln!("Failed to fetch secrets: {}", error);
             exit_code::from_reqwest_error(&error).exit();
         }
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::{command_config, list_request};
+
+    fn requested_url(argv: &[&str]) -> String {
+        let args = command_config()
+            .try_get_matches_from(std::iter::once("list").chain(argv.iter().copied()))
+            .expect("valid arguments");
+        list_request(&reqwest::Client::new(), "http://ring.test", &args)
+            .0
+            .build()
+            .expect("a request")
+            .url()
+            .to_string()
+    }
+
+    #[test]
+    fn several_namespaces_are_all_sent() {
+        assert_eq!(
+            requested_url(&["-n", "prod", "--namespace", "staging"]),
+            "http://ring.test/secrets?namespace=prod&namespace=staging"
+        );
+    }
+
+    #[test]
+    fn a_namespace_is_encoded() {
+        assert_eq!(
+            requested_url(&["-n", "a#b&c"]),
+            "http://ring.test/secrets?namespace=a%23b%26c"
+        );
     }
 }

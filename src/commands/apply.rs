@@ -788,13 +788,11 @@ async fn update_config_on_server(
     auth_token: &str,
     client: &reqwest::Client,
 ) -> Result<(), ApplyError> {
-    let list_url = format!(
-        "{}/configs?namespace={}&name={}",
-        api_url, config.namespace, config.name
-    );
+    let list_url = format!("{}/configs", api_url);
 
     let list_response = client
         .get(&list_url)
+        .query(&[("namespace", &config.namespace), ("name", &config.name)])
         .header("Authorization", format!("Bearer {}", auth_token))
         .send()
         .await
