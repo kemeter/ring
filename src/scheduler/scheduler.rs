@@ -812,7 +812,15 @@ fn format_age(age: Duration) -> String {
 /// Store the outcome of this cycle for `deployment` and announce its status
 /// change. A deployment deleted through the API during the cycle refuses the
 /// write; nothing is announced then, since it never took that status.
+///
+/// A cycle that changed none of the stored columns writes nothing, so
+/// `updated_at` keeps the time of the last change rather than of the last
+/// cycle. Skipping loses nothing: the only other writer of these columns marks
+/// the deployment deleted, and the write would have been refused then.
 async fn write_back(pool: &SqlitePool, old: &Snapshot, deployment: &Deployment) {
+    if deployment.stored() == old.stored {
+        return;
+    }
     match deployments::update(pool, deployment).await {
         Ok(true) => publish_status_change(pool, old, deployment).await,
         Ok(false) => info!(
@@ -3024,11 +3032,11 @@ mod tests {
             .unwrap()
     }
 
-    fn progressing() -> Snapshot {
-        Snapshot {
-            condition: (DeploymentStatus::Progressing, None),
-            message: None,
-        }
+    /// `deployment` as it stood when the cycle loaded it, progressing.
+    fn progressing(deployment: &Deployment) -> Snapshot {
+        let mut loaded = deployment.clone();
+        loaded.set_status(DeploymentStatus::Progressing);
+        loaded.snapshot()
     }
 
     /// The old and new states each carry their status, and a failure only
@@ -3040,10 +3048,9 @@ mod tests {
             deployments::Reason::CrashLoop,
             "Instance a exited with code 1",
         );
-        let old = Snapshot {
-            condition: (DeploymentStatus::Running, None),
-            message: None,
-        };
+        let mut loaded = deployment.clone();
+        loaded.set_status(DeploymentStatus::Running);
+        let old = loaded.snapshot();
 
         let payload = Event::deployment_status_changed(&deployment, &old).payload;
 
@@ -3074,7 +3081,7 @@ mod tests {
         let runtime = MockRuntime::healthy();
         let retired = runtime.retired_log();
 
-        write_back_then_retire(&pool, &progressing(), &mut deployment, &runtime).await;
+        write_back_then_retire(&pool, &progressing(&deployment), &mut deployment, &runtime).await;
 
         let stored = deployments::find(&pool, "job1").await.unwrap().unwrap();
         assert_eq!(stored.status, DeploymentStatus::Completed);
@@ -3167,7 +3174,7 @@ mod tests {
         deployments::create(&pool, &deployment).await.unwrap();
 
         deployment.set_status(DeploymentStatus::Running);
-        write_back(&pool, &progressing(), &deployment).await;
+        write_back(&pool, &progressing(&deployment), &deployment).await;
 
         assert_eq!(queued_events(&pool).await, 1);
     }
@@ -3183,7 +3190,7 @@ mod tests {
         deployments::mark_deleted(&pool, "d1").await.unwrap();
 
         deployment.set_status(DeploymentStatus::Running);
-        write_back(&pool, &progressing(), &deployment).await;
+        write_back(&pool, &progressing(&deployment), &deployment).await;
 
         assert_eq!(
             queued_events(&pool).await,
@@ -3192,6 +3199,51 @@ mod tests {
         );
         let stored = deployments::find(&pool, "d1").await.unwrap().unwrap();
         assert_eq!(stored.status, DeploymentStatus::Deleted);
+    }
+
+    /// A cycle that changed nothing stores nothing, so `updated_at` keeps the
+    /// time of the last change. A change to any stored column is still
+    /// written, even one that leaves the status as it was.
+    #[tokio::test]
+    async fn write_back_stores_only_a_change() {
+        const LAST_CHANGE: &str = "2020-01-01 00:00:00";
+        let pool = new_test_pool().await;
+        let mut deployment = child_with_health_checks("d1", vec![]);
+        deployment.set_status(DeploymentStatus::Running);
+        deployments::create(&pool, &deployment).await.unwrap();
+        sqlx::query("UPDATE deployment SET updated_at = ? WHERE id = 'd1'")
+            .bind(LAST_CHANGE)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        write_back(&pool, &deployment.snapshot(), &deployment).await;
+
+        let stored = deployments::find(&pool, "d1").await.unwrap().unwrap();
+        assert_eq!(
+            stored.updated_at.as_deref(),
+            Some(LAST_CHANGE),
+            "an unchanged deployment is not written"
+        );
+
+        let old = deployment.snapshot();
+        deployment.image_digest = Some("sha256:abc".to_string());
+        write_back(&pool, &old, &deployment).await;
+
+        let stored = deployments::find(&pool, "d1").await.unwrap().unwrap();
+        assert_eq!(stored.image_digest.as_deref(), Some("sha256:abc"));
+        let updated_at = stored
+            .updated_at
+            .expect("a written row keeps an updated_at");
+        assert!(
+            updated_at.as_str() > LAST_CHANGE,
+            "a changed column moves updated_at, got {updated_at}"
+        );
+        assert_eq!(
+            queued_events(&pool).await,
+            0,
+            "the status did not change, so nothing is announced"
+        );
     }
 
     #[test]

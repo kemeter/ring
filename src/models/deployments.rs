@@ -700,11 +700,25 @@ pub(crate) struct Waiting {
 pub(crate) type Condition = (DeploymentStatus, Option<Reason>);
 
 /// Where a deployment stood before a change: its condition and the message
-/// that went with it, to describe the failure it is leaving.
+/// that went with it, to describe the failure it is leaving, and the columns
+/// [`update`] writes, to skip a write that would change nothing.
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
     pub(crate) condition: Condition,
     pub(crate) message: Option<String>,
+    pub(crate) stored: Stored,
+}
+
+/// The columns [`update`] writes, and nothing else: comparing two of them says
+/// whether the write would change the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stored {
+    pub(crate) status: DeploymentStatus,
+    pub(crate) reason: Option<Reason>,
+    pub(crate) message: Option<String>,
+    pub(crate) image_digest: Option<String>,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) waiting: Option<Waiting>,
 }
 
 impl Deployment {
@@ -748,6 +762,18 @@ impl Deployment {
         Snapshot {
             condition: self.condition(),
             message: self.message.clone(),
+            stored: self.stored(),
+        }
+    }
+
+    pub(crate) fn stored(&self) -> Stored {
+        Stored {
+            status: self.status,
+            reason: self.reason,
+            message: self.message.clone(),
+            image_digest: self.image_digest.clone(),
+            parent_id: self.parent_id.clone(),
+            waiting: self.waiting.clone(),
         }
     }
 }
@@ -1165,19 +1191,22 @@ pub(crate) async fn update(
     pool: &SqlitePool,
     deployment: &Deployment,
 ) -> Result<bool, sqlx::Error> {
-    let status = deployment.status.as_str();
+    // Bound from `Stored`, so a column written here is one the scheduler
+    // compares before deciding to write.
+    let stored = deployment.stored();
+    let status = stored.status.as_str();
     let result = sqlx::query(
         "UPDATE deployment SET status = ?, reason = ?, message = ?, updated_at = datetime('now'), \
          image_digest = ?, parent_id = ?, waiting_reason = ?, waiting_message = ? \
          WHERE id = ? AND (status <> 'deleted' OR ? = 'deleted')",
     )
     .bind(status)
-    .bind(deployment.reason.map(Reason::as_str))
-    .bind(&deployment.message)
-    .bind(&deployment.image_digest)
-    .bind(&deployment.parent_id)
-    .bind(deployment.waiting.as_ref().map(|w| w.reason.as_str()))
-    .bind(deployment.waiting.as_ref().map(|w| w.message.as_str()))
+    .bind(stored.reason.map(Reason::as_str))
+    .bind(&stored.message)
+    .bind(&stored.image_digest)
+    .bind(&stored.parent_id)
+    .bind(stored.waiting.as_ref().map(|w| w.reason.as_str()))
+    .bind(stored.waiting.as_ref().map(|w| w.message.as_str()))
     .bind(&deployment.id)
     .bind(status)
     .execute(pool)
