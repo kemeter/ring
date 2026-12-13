@@ -163,6 +163,13 @@ ring_login() {
 # single-quoted jq program with '"$STATE_JQ"'.
 STATE_JQ='(.status + (if .failure then ":" + .failure.reason else "" end))'
 
+# Usage: deleted_flag <expected_state>
+# `--status deleted` when waiting for `deleted`: the listing leaves deleted
+# deployments out unless asked.
+deleted_flag() {
+  [ "${1%%:*}" = "deleted" ] && echo "--status deleted" || true
+}
+
 # Usage: wait_deployment_state <namespace> <name> <expected_state> [timeout_seconds]
 # The expected state is a status, or `status:reason`.
 wait_deployment_state() {
@@ -173,7 +180,7 @@ wait_deployment_state() {
   local got=""
 
   for _ in $(seq 1 "$timeout"); do
-    got=$("$RING_BIN" deployment list --output json 2>/dev/null \
+    got=$("$RING_BIN" deployment list --output json $(deleted_flag "$want") 2>/dev/null \
       | jq -r --arg ns "$namespace" --arg n "$name" \
           '.[] | select(.namespace==$ns and .name==$n) | '"$STATE_JQ" \
       | head -n1)
@@ -221,7 +228,7 @@ wait_deployment_by_image() {
   local got=""
 
   for _ in $(seq 1 "$timeout"); do
-    got=$("$RING_BIN" deployment list --output json 2>/dev/null \
+    got=$("$RING_BIN" deployment list --output json $(deleted_flag "$want") 2>/dev/null \
       | jq -r --arg ns "$namespace" --arg n "$name" --arg img "$image" \
           '.[] | select(.namespace==$ns and .name==$n and .image==$img) | '"$STATE_JQ" \
       | head -n1)

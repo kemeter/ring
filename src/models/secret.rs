@@ -7,7 +7,6 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::collections::HashMap;
 use std::env;
 
 const NONCE_SIZE: usize = 12;
@@ -133,25 +132,39 @@ impl Secret {
     }
 }
 
-const ALLOWED_FILTER_COLUMNS: &[&str] = &["namespace"];
+/// A secret without its value, as a listing shows it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct SecretSummary {
+    pub(crate) id: String,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: Option<String>,
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+}
 
-pub(crate) async fn find_all(
+/// Which secrets [`list`] returns: `None` puts no constraint, `Some` keeps
+/// those in one of its namespaces (none for an empty list).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SecretFilter {
+    pub(crate) namespaces: Option<Vec<String>>,
+}
+
+/// The secrets matching `filter`, without their values: a listing has no use
+/// for them, so they are not read.
+pub(crate) async fn list(
     pool: &SqlitePool,
-    filters: HashMap<String, Vec<String>>,
-) -> Result<Vec<Secret>, sqlx::Error> {
-    let (query, values) = crate::models::query::build_filtered_query(
-        "SELECT id, created_at, updated_at, namespace, name, value FROM secret",
-        &filters,
-        ALLOWED_FILTER_COLUMNS,
-    );
+    filter: &SecretFilter,
+) -> Result<Vec<SecretSummary>, sqlx::Error> {
+    let mut conditions = crate::models::query::Conditions::new();
+    conditions.any_of("namespace", filter.namespaces.as_deref());
+    let query = conditions.apply("SELECT id, created_at, updated_at, namespace, name FROM secret");
 
-    let mut q = sqlx::query_as::<_, SecretRow>(sqlx::AssertSqlSafe(query));
-    for val in &values {
+    let mut q = sqlx::query_as::<_, SecretSummary>(sqlx::AssertSqlSafe(query));
+    for val in conditions.values() {
         q = q.bind(val);
     }
 
-    let rows = q.fetch_all(pool).await?;
-    Ok(rows.into_iter().map(Secret::from).collect())
+    q.fetch_all(pool).await
 }
 
 pub(crate) async fn find(pool: &SqlitePool, id: &str) -> Result<Option<Secret>, sqlx::Error> {

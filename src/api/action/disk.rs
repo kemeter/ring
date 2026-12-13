@@ -246,7 +246,7 @@ fn ensure_detached(config: &ServerConfig, path: &FsPath, file: &File) -> Result<
 }
 
 async fn deployments(state: &AppState) -> Result<Vec<Deployment>> {
-    deployments::find_all(&state.connection, Default::default())
+    deployments::find_all(&state.connection, &Default::default())
         .await
         .map_err(DiskError::internal)
 }

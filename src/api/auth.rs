@@ -409,6 +409,41 @@ pub(crate) fn require_namespace(source: &AuthSource, namespace: &str) -> Result<
     }
 }
 
+/// The namespaces a list may return to the caller, given those it asked for
+/// (`requested`, empty when it asked for none): `None` for every namespace,
+/// otherwise only those listed, possibly none.
+///
+/// A token limited to namespaces gets the ones it asked for within its
+/// boundary, or its whole boundary when it asked for none, so the database
+/// never reads another namespace's rows. A ticket never reaches a list
+/// endpoint; if one did, it would get nothing.
+pub(crate) fn namespace_scope(
+    source: &AuthSource,
+    mut requested: Vec<String>,
+) -> Option<Vec<String>> {
+    // Each namespace once: they become bound parameters of the query.
+    requested.sort();
+    requested.dedup();
+    let scope = match source {
+        AuthSource::Token { namespaces, .. } if namespaces.is_empty() => {
+            (!requested.is_empty()).then_some(requested)
+        }
+        AuthSource::Token { namespaces, .. } if requested.is_empty() => Some(namespaces.clone()),
+        AuthSource::Token { namespaces, .. } => Some(
+            requested
+                .into_iter()
+                .filter(|namespace| namespaces.contains(namespace))
+                .collect(),
+        ),
+        AuthSource::Ticket { .. } => Some(Vec::new()),
+    };
+    scope.map(|mut namespaces| {
+        namespaces.sort();
+        namespaces.dedup();
+        namespaces
+    })
+}
+
 /// Keep only the items whose namespace the caller is allowed to see. List
 /// endpoints can't use [`require_namespace`] (they return many resources across
 /// namespaces), so they filter their result set through this instead: a
@@ -570,7 +605,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthSource, Method, require_namespace, require_scope, scope_for_route,
+        AuthSource, Method, namespace_scope, require_namespace, require_scope, scope_for_route,
         ticket_scope_from_path,
     };
     use crate::api::server::tests::{login, new_test_app};
@@ -585,6 +620,51 @@ mod tests {
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             namespaces: namespaces.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn an_unrestricted_token_lists_what_it_asks_for() {
+        assert_eq!(namespace_scope(&pat(&["admin"], &[]), vec![]), None);
+        assert_eq!(
+            namespace_scope(&pat(&["admin"], &[]), owned(&["a", "b"])),
+            Some(owned(&["a", "b"]))
+        );
+    }
+
+    #[test]
+    fn a_restricted_token_lists_within_its_boundary() {
+        let token = pat(&["deployments:read"], &["a", "b"]);
+        assert_eq!(namespace_scope(&token, vec![]), Some(owned(&["a", "b"])));
+        assert_eq!(
+            namespace_scope(&token, owned(&["b", "c"])),
+            Some(owned(&["b"]))
+        );
+        // Asking only for namespaces outside the boundary lists nothing,
+        // never everything.
+        assert_eq!(namespace_scope(&token, owned(&["c"])), Some(vec![]));
+    }
+
+    #[test]
+    fn the_scope_names_each_namespace_once() {
+        assert_eq!(
+            namespace_scope(&pat(&["admin"], &[]), owned(&["b", "a", "b"])),
+            Some(owned(&["a", "b"]))
+        );
+        let token = pat(&["deployments:read"], &["a", "a", "b"]);
+        assert_eq!(namespace_scope(&token, vec![]), Some(owned(&["a", "b"])));
+    }
+
+    #[test]
+    fn a_ticket_lists_nothing() {
+        let ticket = AuthSource::Ticket {
+            scope: "deployment:logs:x".to_string(),
+        };
+        assert_eq!(namespace_scope(&ticket, vec![]), Some(vec![]));
+        assert_eq!(namespace_scope(&ticket, owned(&["a"])), Some(vec![]));
     }
 
     #[test]

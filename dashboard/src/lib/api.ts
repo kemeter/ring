@@ -352,8 +352,22 @@ export async function logout(): Promise<void> {
   }
 }
 
-export function listDeployments(): Promise<Deployment[]> {
-  return request<Deployment[]>('/deployments');
+/** Every deployment status, in lifecycle order. */
+export const DEPLOYMENT_STATUSES = [
+  'pending',
+  'progressing',
+  'running',
+  'backing_off',
+  'completed',
+  'failed',
+  'deleted'
+] as const;
+
+/** Lists deployments, in one `status` when given. Without it the server leaves
+ *  out `deleted` deployments, which only that status lists. */
+export function listDeployments(status?: string): Promise<Deployment[]> {
+  const qs = status ? `?${new URLSearchParams({ status })}` : '';
+  return request<Deployment[]>(`/deployments${qs}`);
 }
 
 export function getCurrentUser(): Promise<CurrentUser> {

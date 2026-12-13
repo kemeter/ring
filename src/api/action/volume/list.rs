@@ -1,4 +1,4 @@
-use crate::api::auth::{Auth, filter_by_namespace};
+use crate::api::auth::{Auth, filter_by_namespace, namespace_scope};
 use crate::api::list_query::{ListQuery, QueryError};
 use crate::api::server::Db;
 use crate::api::validation::problem_response;
@@ -65,19 +65,16 @@ pub(crate) async fn list(
     State(pool): State<Db>,
     auth: Auth,
 ) -> impl IntoResponse {
-    let mut filters: HashMap<String, Vec<String>> = HashMap::new();
-    if !query_parameters.namespaces.is_empty() {
-        filters.insert(String::from("namespace"), query_parameters.namespaces);
-    }
-    if !query_parameters.names.is_empty() {
-        filters.insert(String::from("name"), query_parameters.names);
-    }
+    // Scope (`volumes:read`) is enforced centrally. The token's namespace boundary
+    // goes into the query, so the database never reads another namespace's
+    // volumes; `filter_by_namespace` below stays as a second guard.
+    let filter = volumes::VolumeFilter {
+        namespaces: namespace_scope(&auth.source, query_parameters.namespaces),
+        names: (!query_parameters.names.is_empty()).then_some(query_parameters.names),
+    };
 
-    match volumes::find_all(&pool, filters).await {
+    match volumes::find_all(&pool, &filter).await {
         Ok(list) => {
-            // The `namespace[]` query parameter is the caller's own filter, not
-            // a boundary: a namespace-scoped token must not see other
-            // namespaces' volumes (host_path included) just by omitting it.
             let list = filter_by_namespace(&auth.source, list, |v| v.namespace.as_str());
 
             let output: Vec<VolumeOutput> = list

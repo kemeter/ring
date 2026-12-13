@@ -11,6 +11,10 @@ The API used to drop any key of a JSON body it did not know, at any depth: a typ
 - Update the CLI along with the server: an older `ring apply` sends keys of its own (`files`, `interpolate`, and `namespace` on a config update).
 - Scripts and integrations calling the API directly must send only the documented fields.
 
+### Deleted deployments in listings
+
+`GET /deployments` and `ring deployment list` no longer list `deleted` deployments unless asked: pass `status=deleted` (`--status deleted`), alongside the other statuses you want. `GET /deployments/{id}` still returns a deleted deployment until it is purged.
+
 ### Strict list filters
 
 `GET /deployments`, `/configs`, `/secrets` and `/volumes` used to ignore a query parameter they did not know, and to accept any value: a typo such as `?namespaces=prod` listed every namespace, and `?status=runing` listed nothing. They now answer `400` (`application/problem+json`, the parameter or value in `detail`) for an unknown parameter, an empty value, an unknown `status`, `reason` or `kind`, and an `instances` other than `true` or `false`.

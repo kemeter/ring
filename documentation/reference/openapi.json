@@ -3004,7 +3004,7 @@
             }
           },
           {
-            "description": "Only these statuses. Repeat it for any of several",
+            "description": "Only these statuses. Repeat it for any of several. Without it, every status but `deleted`",
             "in": "query",
             "name": "status",
             "required": false,
