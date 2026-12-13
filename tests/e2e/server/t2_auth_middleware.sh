@@ -20,7 +20,8 @@
 #        a. mint via Bearer             → 200 + ticket
 #        b. ticket on its own logs route→ 200 (SSE reached through middleware)
 #        c. ticket on a different id    → 401 (scope is per-deployment)
-#        d. ticket on a non-logs route  → 401 (tickets are logs-only)
+#        d. ticket on a non-logs route  → 401 (a logs ticket opens logs only,
+#           not the list nor the exec route)
 
 set -euo pipefail
 
@@ -129,6 +130,22 @@ c=$(code "$URL/does-not-exist")
 [ "$c" = "404" ] || fail "6: unknown route must be 404 (not $c) — route_layer leaking auth onto unmatched routes"
 log "6 (unknown route, no token): 404 not 401"
 
+# A ticket is minted for an existing deployment only: the server checks its
+# scope and namespace against the deployment the stream opens. No replica: the
+# checks need the deployment's record, not a running container.
+create_deployment() {
+  local body id
+  body=$(curl -s --max-time 5 -X POST "$URL/deployments" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"namespace\":\"t2\",\"name\":\"$1\",\"runtime\":\"docker\",\"kind\":\"worker\",\"image\":\"nginx\",\"replicas\":0}")
+  id=$(echo "$body" | jq -r '.id // empty')
+  [ -n "$id" ] || { echo "$body" >&2; fail "could not create deployment $1"; }
+  echo "$id"
+}
+DEP1=$(create_deployment t2-one)
+DEP2=$(create_deployment t2-two)
+
 # --- Invariant 7a: mint a stream ticket via Bearer ---
 mint() {
   curl -s --max-time 5 -X POST "$URL/auth/stream-ticket" \
@@ -136,35 +153,45 @@ mint() {
     -H 'Content-Type: application/json' \
     -d "{\"scope\":\"deployment:logs:$1\"}"
 }
-ticket_body=$(mint dep1)
-TICKET=$(echo "$ticket_body" | jq -r '.ticket // empty')
-[ -n "$TICKET" ] || { echo "$ticket_body" >&2; fail "7a: stream-ticket mint must return a ticket"; }
+# A fresh ticket for $1, or fail: a 401 on an empty or `null` ticket would
+# prove nothing about how the server treats a valid one.
+ticket_for() {
+  local body ticket
+  body=$(mint "$1")
+  ticket=$(echo "$body" | jq -r '.ticket // empty')
+  [ -n "$ticket" ] || { echo "$body" >&2; fail "$2: stream-ticket mint must return a ticket"; }
+  echo "$ticket"
+}
+TICKET=$(ticket_for "$DEP1" 7a)
 log "7a (mint via Bearer): got ticket"
 
 # --- Invariant 7b: ticket opens its own scoped logs route (live SSE) ---
 # The logs route has no timeout layer; the middleware only wraps the head, so
-# the stream must start. We treat "connection established + first bytes / clean
-# timeout" as success and assert the status line is 200, not 401.
+# the stream must start: its status line is 200, not 401.
 c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
-  "$URL/deployments/dep1/logs?ticket=$TICKET" || true)
-# curl exits 28 on --max-time for a never-ending SSE stream; in that case it
-# still captured the 200 status line. Empty means it was cut before headers.
-if [ "$c" != "200" ] && [ -n "$c" ] && [ "$c" != "000" ]; then
-  fail "7b: ticket on its own logs route must be 200, got $c"
-fi
-log "7b (ticket on own logs route): reached handler (status ${c:-stream})"
+  "$URL/deployments/$DEP1/logs?follow=true&ticket=$TICKET" || true)
+# curl exits 28 on --max-time for a never-ending SSE stream, and still reports
+# the status line it received; `000` means no response at all.
+[ "$c" = "200" ] || fail "7b: ticket on its own logs stream must be 200, got ${c:-nothing}"
+log "7b (ticket on own logs stream): 200"
 
 # --- Invariant 7c: ticket is per-deployment — wrong id → 401 ---
 # Mint a fresh ticket: tickets are single-use, 7b consumed the first one.
-TICKET2=$(mint dep1 | jq -r '.ticket')
-c=$(code "$URL/deployments/dep2/logs?ticket=$TICKET2")
-[ "$c" = "401" ] || fail "7c: dep1 ticket on dep2 logs must be 401, got $c"
+TICKET2=$(ticket_for "$DEP1" 7c)
+c=$(code "$URL/deployments/$DEP2/logs?ticket=$TICKET2")
+[ "$c" = "401" ] || fail "7c: a ticket for one deployment on another's logs must be 401, got $c"
 log "7c (ticket on different deployment): 401"
 
 # --- Invariant 7d: a ticket is logs-only — non-logs route → 401 ---
-TICKET3=$(mint dep1 | jq -r '.ticket')
+TICKET3=$(ticket_for "$DEP1" 7d)
 c=$(code "$URL/deployments?ticket=$TICKET3")
 [ "$c" = "401" ] || fail "7d: ticket on non-logs route must be 401, got $c"
-log "7d (ticket on non-logs route): 401"
+# The exec route takes tickets too, but only exec ones: a logs ticket of the
+# same deployment must not open a shell. Exec is off in this config, so a
+# ticket let through would reach the handler and answer something else.
+TICKET4=$(ticket_for "$DEP1" 7d)
+c=$(code "$URL/deployments/$DEP1/exec?ticket=$TICKET4")
+[ "$c" = "401" ] || fail "7d: a logs ticket on its deployment's exec route must be 401, got $c"
+log "7d (ticket on non-logs route, exec included): 401"
 
 log "== T2-server: PASS =="
