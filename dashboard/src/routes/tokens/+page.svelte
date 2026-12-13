@@ -3,10 +3,10 @@
   import CreatePanel from '#lib/CreatePanel.svelte';
   import OneTimeValue from '#lib/OneTimeValue.svelte';
   import ResourceTable from '#lib/ResourceTable.svelte';
+  import { invalidate, keys, queries } from '#lib/queries.ts';
   import {
     TOKEN_SCOPES,
     createToken,
-    listTokens,
     revokeToken,
     rotateToken,
     type Token,
@@ -14,7 +14,6 @@
   } from '#lib/api.ts';
   import { formatDate } from '#lib/utils.ts';
 
-  let table: ResourceTable<Token> | undefined = $state();
   let creating = $state(false);
   let form = $state({
     name: '',
@@ -37,17 +36,17 @@
       expire_at: form.expiresOn ? `${form.expiresOn}T23:59:59Z` : undefined
     });
     form = { name: '', scopes: ['deployments:read'], namespaces: '', expiresOn: '' };
-    await table?.refresh();
+    await invalidate(keys.tokens);
   }
 
   async function rotate(t: Token) {
     revealed = await rotateToken(t.id);
-    await table?.refresh();
+    await invalidate(keys.tokens);
   }
 
   async function revoke(t: Token) {
     await revokeToken(t.id);
-    await table?.refresh();
+    await invalidate(keys.tokens);
   }
 
   const columns = [
@@ -82,11 +81,10 @@
 </script>
 
 <ResourceTable
-  bind:this={table}
   title="Tokens"
   subtitle="Your personal access tokens — only yours are ever listed"
   {columns}
-  load={listTokens}
+  query={queries.tokens()}
   key={(t: Token) => t.id}
 >
   {#snippet actions()}

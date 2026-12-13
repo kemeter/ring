@@ -1,21 +1,14 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { createQuery } from '@tanstack/svelte-query';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import {
     deleteDeployment,
-    getDeployment,
-    getDeploymentHealthChecks,
-    getDeploymentMetrics,
-    listDeploymentEvents,
-    type DeploymentDetail,
     type DeploymentEvent,
     type DeploymentPort,
-    type DeploymentStats,
     type DeploymentVolume,
     type EnvValue,
-    type HealthCheck,
-    type HealthCheckResult
+    type HealthCheck
   } from '#lib/api.ts';
   import ConfirmAction from '#lib/ConfirmAction.svelte';
   import CopyButton from '#lib/CopyButton.svelte';
@@ -23,87 +16,45 @@
   import ExecTerminal from '#lib/ExecTerminal.svelte';
   import { statusKind, statusLabel, statusMessage } from '#lib/status.ts';
   import DetailTableCard from '#lib/DetailTableCard.svelte';
-  import { hasSession } from '#lib/auth.ts';
-  import { formatBytes, formatDate, timeAgo } from '#lib/utils.ts';
-
-  let detail = $state<DeploymentDetail | null>(null);
-  let events = $state<DeploymentEvent[]>([]);
-  let metrics = $state<DeploymentStats | null>(null);
-  let metricsError = $state<string | null>(null);
-  let hcHistory = $state<HealthCheckResult[]>([]);
-  let loading = $state(true);
-  let errorMsg = $state<string | null>(null);
-  let lastFetch = $state<Date | null>(null);
-  let poll: ReturnType<typeof setInterval> | null = null;
+  import { errorText, invalidate, keys, queries, queryClient } from '#lib/queries.ts';
+  import RefreshControl from '#lib/RefreshControl.svelte';
+  import { formatBytes, formatDate } from '#lib/utils.ts';
 
   let id = $derived(page.params.id ?? '');
 
-  async function refresh() {
-    if (!id) {
-      return;
-    }
-    try {
-      // Events and metrics can fail (older API, or a deployment with no live
-      // instances) without invalidating the rest of the page — degrade
-      // gracefully. Metrics carry their own error so the card can explain why
-      // it's empty instead of silently showing nothing.
-      const [d, ev, m, hc] = await Promise.all([
-        getDeployment(id),
-        listDeploymentEvents(id).catch(() => [] as DeploymentEvent[]),
-        getDeploymentMetrics(id)
-          .then((stats) => {
-            metricsError = null;
-            return stats;
-          })
-          .catch((e) => {
-            metricsError = e instanceof Error ? e.message : String(e);
-            return null;
-          }),
-        getDeploymentHealthChecks(id).catch(() => [] as HealthCheckResult[])
-      ]);
-      metrics = m;
-      hcHistory = hc;
-      // The API omits empty collections in some shapes (e.g. health_checks
-      // is missing entirely when none are configured). Normalize so the
-      // template can safely read `.length`, `Object.keys`, etc.
-      detail = {
-        ...d,
-        command: d.command ?? [],
-        ports: d.ports ?? [],
-        volumes: d.volumes ?? [],
-        instances: d.instances ?? [],
-        labels: d.labels ?? {},
-        environment: d.environment ?? {},
-        health_checks: d.health_checks ?? []
-      };
-      events = ev;
-      errorMsg = null;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    } finally {
-      loading = false;
-      lastFetch = new Date();
-    }
+  // Events, metrics and health checks can fail (older API, or a deployment
+  // with no live instances) without invalidating the rest of the page: each
+  // is its own query, so only the deployment itself decides the error state.
+  const detailQuery = createQuery(() => ({ ...queries.deployment(id), enabled: id !== '' }));
+  const eventsQuery = createQuery(() => ({ ...queries.deploymentEvents(id), enabled: id !== '' }));
+  const metricsQuery = createQuery(() => ({
+    ...queries.deploymentMetrics(id),
+    enabled: id !== ''
+  }));
+  const hcQuery = createQuery(() => ({
+    ...queries.deploymentHealthChecks(id),
+    enabled: id !== ''
+  }));
+
+  let detail = $derived(detailQuery.data ?? null);
+  let events = $derived(eventsQuery.data ?? []);
+  // A failed refresh hides the last numbers rather than showing stale ones,
+  // so the card can explain why it is empty.
+  let metrics = $derived(metricsQuery.isError ? null : (metricsQuery.data ?? null));
+  let metricsError = $derived(errorText(metricsQuery.error));
+  let hcHistory = $derived(hcQuery.data ?? []);
+  let loading = $derived(detailQuery.isPending);
+  let errorMsg = $derived(errorText(detailQuery.error));
+
+  function refresh() {
+    return queryClient.refetchQueries({ queryKey: keys.deployment(id), type: 'active' });
   }
-
-  onMount(() => {
-    if (!hasSession()) {
-      goto('/login');
-      return;
-    }
-    void refresh();
-    poll = setInterval(() => void refresh(), 5000);
-  });
-
-  onDestroy(() => {
-    if (poll) {
-      clearInterval(poll);
-    }
-  });
 
   async function removeDeployment() {
     await deleteDeployment(id);
-    goto('/deployments');
+    await invalidate(keys.deployments);
+    await goto('/deployments');
+    queryClient.removeQueries({ queryKey: keys.deployment(id) });
   }
 
   function envDisplay(value: EnvValue): { kind: 'literal' | 'secret'; text: string } {
@@ -217,12 +168,7 @@
       </p>
     </div>
     <div class="header-actions">
-      {#if lastFetch}
-        <span class="refresh-meta">updated {timeAgo(lastFetch)}</span>
-      {/if}
-      <button class="btn-secondary" onclick={refresh} disabled={loading}>
-        {loading ? 'loading…' : 'Refresh'}
-      </button>
+      <RefreshControl updatedAt={detailQuery.dataUpdatedAt} pending={loading} {refresh} />
       {#if detail.status !== 'deleted'}
         <ConfirmAction
           label="Delete"
