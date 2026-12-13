@@ -1,4 +1,5 @@
 use crate::api::dto::deployment::DeploymentOutput;
+use crate::cli::list_query;
 use crate::cli::output::{output_arg, output_format};
 use crate::cli::problem_json::http_error_list;
 use crate::cli::style;
@@ -15,9 +16,10 @@ pub(crate) fn command_config() -> Command {
         .about("List deployments")
         .arg(
             Arg::new("namespace")
+                .action(ArgAction::Append)
                 .short('n')
                 .long("namespace")
-                .help("restrict only namespace"),
+                .help("Only this namespace (repeatable; any of them)"),
         )
         .arg(
             Arg::new("status")
@@ -74,6 +76,24 @@ struct DeploymentTableItem {
     reason: String,
 }
 
+/// The query parameter each argument fills.
+const QUERY: &[(&str, &str)] = &[
+    ("namespace", "namespace"),
+    ("status", "status"),
+    ("reason", "reason"),
+    ("type", "kind"),
+    ("label", "label"),
+];
+
+/// `GET /deployments` with the query of `args`, and the namespaces it asks for.
+fn list_request(
+    client: &reqwest::Client,
+    api_url: &str,
+    args: &ArgMatches,
+) -> (reqwest::RequestBuilder, String) {
+    list_query::request(client, &format!("{api_url}/deployments"), args, QUERY)
+}
+
 pub(crate) async fn execute(
     args: &ArgMatches,
     mut configuration: Config,
@@ -81,54 +101,8 @@ pub(crate) async fn execute(
 ) {
     let api_url = configuration.get_api_url();
     let auth_config = load_auth_config(configuration.name.clone());
-    let mut query = format!("{}/deployments", api_url);
-    let mut params: Vec<String> = Vec::new();
-
-    let mut ns_scope: Vec<String> = Vec::new();
-    if args.contains_id("namespace") {
-        let namespace = args.get_many::<String>("namespace").unwrap();
-
-        for namespace in namespace {
-            params.push(format!("namespace[]={}", namespace));
-            ns_scope.push(namespace.clone());
-        }
-    }
-    let ns_label = if ns_scope.is_empty() {
-        "all".to_string()
-    } else {
-        ns_scope.join(",")
-    };
-
-    for filter in ["status", "reason"] {
-        if let Some(values) = args.get_many::<String>(filter) {
-            for value in values {
-                params.push(format!("{filter}[]={value}"));
-            }
-        }
-    }
-
-    if args.contains_id("type") {
-        let type_filter = args.get_one::<String>("type").unwrap();
-        params.push(format!("kind={}", type_filter));
-    }
-
-    if args.contains_id("label") {
-        let labels = args.get_many::<String>("label").unwrap();
-        for label in labels {
-            // A selector like `env=prod` carries an `=`; percent-encode it so
-            // the server parses one `label[]` value, not `label[]=env` + `prod`.
-            let encoded: String = url::form_urlencoded::byte_serialize(label.as_bytes()).collect();
-            params.push(format!("label[]={}", encoded));
-        }
-    }
-
-    if !params.is_empty() {
-        query.push('?');
-        query.push_str(&params.join("&"));
-    }
-
-    let request = client
-        .get(&*query)
+    let (request, ns_label) = list_request(client, &api_url, args);
+    let request = request
         .header("Authorization", format!("Bearer {}", auth_config.token))
         .send()
         .await;
@@ -252,7 +226,7 @@ fn keep_reasons(body: &str, reasons: &[&str]) -> serde_json::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_reasons, reason_cell};
+    use super::{command_config, keep_reasons, list_request, reason_cell};
     use crate::api::dto::deployment::DeploymentOutput;
 
     fn output(json: serde_json::Value) -> DeploymentOutput {
@@ -316,5 +290,71 @@ mod tests {
         let body = include_str!("../../fixtures/deployments_v0_12_0.json");
 
         assert_eq!(keep_reasons(body, &["crash_loop"]).unwrap(), "[]");
+    }
+
+    /// The URL `ring deployment list` requests for `argv`.
+    fn requested_url(argv: &[&str]) -> String {
+        let args = command_config()
+            .try_get_matches_from(std::iter::once("list").chain(argv.iter().copied()))
+            .expect("valid arguments");
+        list_request(&reqwest::Client::new(), "http://ring.test", &args)
+            .0
+            .build()
+            .expect("a request")
+            .url()
+            .to_string()
+    }
+
+    #[test]
+    fn no_filter_requests_no_query() {
+        assert_eq!(requested_url(&[]), "http://ring.test/deployments");
+    }
+
+    #[test]
+    fn several_namespaces_are_all_sent() {
+        assert_eq!(
+            requested_url(&["-n", "prod", "--namespace", "staging"]),
+            "http://ring.test/deployments?namespace=prod&namespace=staging"
+        );
+    }
+
+    #[test]
+    fn values_are_encoded_so_they_cannot_cut_or_add_a_parameter() {
+        let url = requested_url(&["-n", "prod#old", "-s", "failed", "-l", "a&b=c+d"]);
+        assert_eq!(
+            url,
+            "http://ring.test/deployments?namespace=prod%23old&status=failed&label=a%26b%3Dc%2Bd"
+        );
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            [
+                ("namespace".to_string(), "prod#old".to_string()),
+                ("status".to_string(), "failed".to_string()),
+                ("label".to_string(), "a&b=c+d".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_filter_maps_onto_its_parameter() {
+        assert_eq!(
+            requested_url(&[
+                "-s",
+                "running",
+                "-s",
+                "failed",
+                "--reason",
+                "crash_loop",
+                "--type",
+                "job",
+                "-l",
+                "env=prod",
+                "-l",
+                "tier",
+            ]),
+            "http://ring.test/deployments?status=running&status=failed&reason=crash_loop&kind=job&label=env%3Dprod&label=tier"
+        );
     }
 }
