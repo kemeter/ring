@@ -94,6 +94,48 @@ async fn resolve_environment(
     Ok(())
 }
 
+/// The size of the boot volume `name` of `namespace`, as the volume declares
+/// it, `None` for the size of the image it is filled with. A boot volume no one
+/// created is registered as a `block` volume on first use, like a named volume
+/// a deployment mounts.
+///
+/// The start waits when the volume cannot be read, rather than fill it at a
+/// size it may not have, and is refused when a volume of that name is not a
+/// `block` volume.
+async fn boot_volume_size(
+    pool: &SqlitePool,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<u64>, reconcile::StartBlocker> {
+    let unreadable = |e: sqlx::Error| reconcile::StartBlocker::Unresolved {
+        event_reason: "volume_resolution_error",
+        message: format!("Failed to read boot volume '{name}': {e}"),
+        transient: true,
+    };
+    crate::models::volumes::register_if_absent(pool, namespace, name, "block")
+        .await
+        .map_err(unreadable)?;
+    let volume = crate::models::volumes::find_by_name(pool, namespace, name)
+        .await
+        .map_err(unreadable)?
+        .ok_or_else(|| reconcile::StartBlocker::Unresolved {
+            event_reason: "volume_resolution_error",
+            message: format!("Boot volume '{name}' was deleted while being registered"),
+            transient: true,
+        })?;
+    if volume.backend_type != "block" {
+        return Err(reconcile::StartBlocker::Unresolved {
+            event_reason: "volume_resolution_error",
+            message: format!(
+                "Volume '{name}' is a {} volume; a VM boots on a block volume",
+                volume.backend_type
+            ),
+            transient: false,
+        });
+    }
+    Ok(volume.size.and_then(|size| u64::try_from(size).ok()))
+}
+
 /// Resolve `config.image_pull_secret` into inline registry credentials before
 /// the runtime pulls. The named `Secret` (same namespace) holds a Docker
 /// `config.json` payload (`dockerconfigjson`); we decrypt it, pick the entry for
@@ -2026,15 +2068,24 @@ pub(crate) async fn schedule(
                     .get(&resolved.namespace)
                     .copied()
                     .unwrap_or(config.server.admission.default_level);
-                use crate::models::security_level::{AdmittedImage, restrict_managed_disk};
-                let admitted = AdmittedImage::decide(
+                resolved.admitted_image = crate::models::security_level::AdmittedImage::decide(
                     &resolved, level, &config.server.admission.allowed_image_paths,
                 );
-                resolved.admitted_image = restrict_managed_disk(
-                    admitted,
-                    &resolved,
-                    config.server.disks.root.as_deref(),
-                );
+                if deployment.config.as_ref().is_some_and(|c| c.persistent_disk.is_some()) {
+                    start_blocker.get_or_insert(reconcile::StartBlocker::Unresolved {
+                        event_reason: "persistent_disk_removed",
+                        message: "config.persistent_disk was replaced by config.boot_volume: redeploy naming a block volume, or the VM would boot on a fresh copy of its image".to_string(),
+                        transient: false,
+                    });
+                }
+                if let Some(name) = deployment.boot_volume() {
+                    match boot_volume_size(&pool, &deployment.namespace, name).await {
+                        Ok(size) => resolved.boot_volume_size = size,
+                        Err(blocker) => {
+                            start_blocker.get_or_insert(blocker);
+                        }
+                    }
+                }
             }
 
             // Resolve config.image_pull_secret into inline credentials before
@@ -2308,6 +2359,62 @@ mod tests {
         pool
     }
 
+    #[tokio::test]
+    async fn a_boot_volume_is_registered_on_first_use_and_sized_by_its_volume() {
+        let pool = new_test_pool().await;
+        assert!(matches!(
+            boot_volume_size(&pool, "vms", "root").await,
+            Ok(None)
+        ));
+        let registered = crate::models::volumes::find_by_name(&pool, "vms", "root")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(registered.backend_type, "block");
+
+        let sized = crate::models::volumes::Volume::create(
+            "sized".into(),
+            "vms".into(),
+            Some(4096),
+            "block".into(),
+            "sized".into(),
+            Default::default(),
+        );
+        crate::models::volumes::insert(&pool, &sized).await.unwrap();
+        assert!(matches!(
+            boot_volume_size(&pool, "vms", "sized").await,
+            Ok(Some(4096))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_vm_does_not_boot_on_a_volume_that_is_not_a_block_volume() {
+        let pool = new_test_pool().await;
+        crate::models::volumes::register_if_absent(&pool, "vms", "files", "directory")
+            .await
+            .unwrap();
+        assert!(matches!(
+            boot_volume_size(&pool, "vms", "files").await,
+            Err(reconcile::StartBlocker::Unresolved {
+                transient: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_boot_volume_that_cannot_be_read_waits_instead_of_filling_unsized() {
+        let pool = new_test_pool().await;
+        pool.close().await;
+        assert!(matches!(
+            boot_volume_size(&pool, "vms", "root").await,
+            Err(reconcile::StartBlocker::Unresolved {
+                transient: true,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn a_lowered_level_blocks_the_next_instance() {
         let host_network = Deployment {
@@ -2344,6 +2451,7 @@ mod tests {
     fn child_with_health_checks(id: &str, hcs: Vec<HealthCheck>) -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.to_string(),
             // Match how Ring actually stores timestamps (`Utc::now().to_string()`),
             // not RFC3339 — the deadline parser must handle this exact format.
@@ -3318,7 +3426,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: Some(restart_interval.to_string()),
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });

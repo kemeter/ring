@@ -6,7 +6,7 @@
 //! copy, or boot on, a file the check never saw. The image is now opened once,
 //! the file opened is checked against what admission allowed, and everything
 //! after goes through that open file: the probe and the copy read it, and a
-//! VMM booting on the image itself (a persistent disk, a squashfs root) gets it
+//! VMM booting on the disk itself (a boot volume, a squashfs root) gets it
 //! as an inherited descriptor, `/proc/self/fd/<n>`, which it keeps for as long
 //! as it runs, guest reboots included.
 

@@ -706,62 +706,77 @@ async fn published_port_conflicts(pool: &Db, input: &DeploymentInput) -> Violati
     errors
 }
 
-/// Another active VM deployment using the same disk, when either one boots on
-/// it as a persistent disk. Two VMs writing one disk would corrupt it, and a
-/// private copy taken while another VM writes the disk would be inconsistent.
-/// The runtime also refuses a held disk, but only once the VM starts. The same
-/// namespace and name is a redeploy, which replaces its holder. Disks are
-/// compared by identity, so a hard link or another path to them still counts.
-async fn persistent_disk_conflicts(
+/// What keeps `input` off its boot volume: another active deployment of the
+/// namespace booting on it (two VMs writing one disk would corrupt it), or a
+/// volume of that name that is not a `block` volume. The runtime also refuses
+/// a held volume, but only once the VM starts. The same namespace and name is
+/// a redeploy, which replaces its holder.
+async fn boot_volume_conflicts(
     pool: &Db,
     input: &deployments::Deployment,
     errors: &mut ViolationList,
 ) {
-    const VM_RUNTIMES: [&str; 2] = ["cloud-hypervisor", "firecracker"];
-    if !VM_RUNTIMES.contains(&input.runtime.as_str()) {
+    let Some(name) = input.boot_volume() else {
         return;
+    };
+    match crate::models::volumes::find_by_name(pool, &input.namespace, name).await {
+        Ok(Some(volume)) if volume.backend_type != "block" => {
+            errors.push(Violation::new(
+                "config.boot_volume",
+                format!(
+                    "volume '{}' is a {} volume; a VM boots on a block volume",
+                    name, volume.backend_type
+                ),
+                "deployment.config.boot_volume.not_block",
+            ));
+            return;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            error!(
+                "Failed to load volume '{}' to check a boot volume: {}",
+                name, e
+            );
+            errors.push(unverified_boot_volume());
+            return;
+        }
     }
-    let persistent =
-        |config: &Option<DeploymentConfig>| config.as_ref().is_some_and(|c| c.persistent_disk);
-    let input_persistent = persistent(&input.config);
     let active = match deployments::find_all(pool, &Default::default()).await {
         Ok(all) => all,
         Err(e) => {
-            error!(
-                "Failed to load deployments to check persistent disks: {}",
-                e
-            );
+            error!("Failed to load deployments to check boot volumes: {}", e);
+            errors.push(unverified_boot_volume());
             return;
         }
-    };
-    let input_id =
-        crate::hypervisor::persistent_disk::disk_id(std::path::Path::new(&input.image)).ok();
-    let same_disk = |image: &str| {
-        image == input.image
-            || input_id.is_some_and(|id| {
-                crate::hypervisor::persistent_disk::disk_id(std::path::Path::new(image)).ok()
-                    == Some(id)
-            })
     };
     let holder = active.iter().find(|other| {
         !matches!(
             other.status,
             DeploymentStatus::Deleted | DeploymentStatus::Completed | DeploymentStatus::Failed
-        ) && !(other.namespace == input.namespace && other.name == input.name)
-            && VM_RUNTIMES.contains(&other.runtime.as_str())
-            && (input_persistent || persistent(&other.config))
-            && same_disk(&other.image)
+        ) && other.namespace == input.namespace
+            && other.name != input.name
+            && other.boot_volume() == Some(name)
     });
     if let Some(holder) = holder {
         errors.push(Violation::new(
-            "image",
+            "config.boot_volume",
             format!(
-                "disk '{}' is already used by deployment '{}/{}', and a persistent disk is used by one VM at a time",
-                input.image, holder.namespace, holder.name
+                "volume '{}' is already the boot volume of deployment '{}/{}', and one VM at a time boots on a volume",
+                name, holder.namespace, holder.name
             ),
-            "deployment.image.persistent_disk_in_use",
+            "deployment.config.boot_volume.in_use",
         ));
     }
+}
+
+/// A boot volume whose use could not be checked: refused rather than risk a
+/// second VM on it.
+fn unverified_boot_volume() -> Violation {
+    Violation::new(
+        "config.boot_volume",
+        "whether another deployment boots on this volume could not be checked; retry",
+        "deployment.config.boot_volume.unverified",
+    )
 }
 
 fn validate_ports(input: &DeploymentInput, errors: &mut ViolationList) {
@@ -992,8 +1007,8 @@ fn validate_image_content(
     }
     let config = input.config.as_ref();
     let wants_cloud_init = config.is_some_and(|c| c.cloud_init.is_some());
-    let persistent = config.is_some_and(|c| c.persistent_disk);
-    if !(wants_cloud_init || persistent) {
+    let on_volume = config.is_some_and(|c| c.boot_volume.is_some());
+    if !(wants_cloud_init || on_volume) {
         return;
     }
     // An image that cannot be opened as admitted (missing, swapped since
@@ -1025,11 +1040,11 @@ fn validate_image_content(
             "deployment.config.cloud_init.runtime_unsupported",
         ));
     }
-    if persistent {
+    if on_volume {
         errors.push(Violation::new(
             "image",
-            "a squashfs image is read-only and cannot be a persistent disk; use an ext4 image",
-            "deployment.image.persistent_disk_read_only",
+            "a squashfs image is read-only and cannot fill a boot volume; use an ext4 image",
+            "deployment.image.boot_volume_read_only",
         ));
     }
 }
@@ -1038,34 +1053,53 @@ fn validate_runtime_constraints(input: &DeploymentInput, errors: &mut ViolationL
     validate_cloud_init(input, errors);
     validate_environment_units(input, errors);
 
-    // A persistent disk is the VM's own image, booted in place: only the VM
-    // runtimes boot on an image file, and only one VM may write it at a time.
-    if input.config.as_ref().is_some_and(|c| c.persistent_disk) {
+    if input
+        .config
+        .as_ref()
+        .is_some_and(|c| c.persistent_disk.is_some())
+    {
+        errors.push(Violation::new(
+            "config.persistent_disk",
+            "persistent_disk was replaced by boot_volume: name a block volume for the VM to boot on",
+            "deployment.config.persistent_disk.removed",
+        ));
+    }
+
+    // A boot volume is a disk the VM boots on in place: only the VM runtimes
+    // boot on a disk, and only one VM may write it at a time.
+    if let Some(name) = input.config.as_ref().and_then(|c| c.boot_volume.as_deref()) {
         if !matches!(input.runtime.as_str(), "cloud-hypervisor" | "firecracker") {
             errors.push(Violation::new(
-                "config.persistent_disk",
+                "config.boot_volume",
                 format!(
-                    "persistent_disk is not supported on the {} runtime (supported: cloud-hypervisor, firecracker); use a volume to keep data",
+                    "boot_volume is not supported on the {} runtime (supported: cloud-hypervisor, firecracker); mount a volume to keep data",
                     input.runtime
                 ),
-                "deployment.config.persistent_disk.runtime_unsupported",
+                "deployment.config.boot_volume.runtime_unsupported",
+            ));
+        }
+        if !crate::hypervisor::boot_volume::is_name(name) {
+            errors.push(Violation::new(
+                "config.boot_volume",
+                "must be a block volume name: 2 to 200 lowercase letters, digits, '_', '.' and '-', starting and ending with a letter or digit",
+                "deployment.config.boot_volume.format",
             ));
         }
         if input.replicas > 1 {
             errors.push(Violation::new(
                 "replicas",
                 format!(
-                    "a persistent disk is written by one VM at a time; replicas must be 1, got {}",
+                    "a boot volume is written by one VM at a time; replicas must be 1, got {}",
                     input.replicas
                 ),
-                "deployment.replicas.persistent_disk_conflict",
+                "deployment.replicas.boot_volume_conflict",
             ));
         }
         if input.autoscale.is_some() {
             errors.push(Violation::new(
                 "autoscale",
-                "a persistent disk is written by one VM at a time; it cannot be autoscaled",
-                "deployment.autoscale.persistent_disk_conflict",
+                "a boot volume is written by one VM at a time; it cannot be autoscaled",
+                "deployment.autoscale.boot_volume_conflict",
             ));
         }
     }
@@ -1573,6 +1607,7 @@ pub(crate) async fn create(
 
     let deployment = deployments::Deployment {
         admitted_image: Default::default(),
+        boot_volume_size: None,
         id: Uuid::new_v4().to_string(),
         name: input.name.clone(),
         runtime: input.runtime.clone(),
@@ -1674,24 +1709,9 @@ pub(crate) async fn create(
         &configuration.server.admission.allowed_image_paths,
     );
     let mut violations = ViolationList::new();
-    let scoped = security_level::restrict_managed_disk(
-        admitted.clone(),
-        &deployment,
-        configuration.server.disks.root.as_deref(),
-    );
-    if !matches!(admitted, security_level::AdmittedImage::Refused)
-        && matches!(scoped, security_level::AdmittedImage::Refused)
-    {
-        violations.push(Violation::new(
-            "image",
-            "Managed VM disks belong to their storage namespace.",
-            "deployment.image.disk_namespace_forbidden",
-        ));
-    } else {
-        validate_image_content(&deployment, &scoped, &mut violations);
-    }
+    validate_image_content(&deployment, &admitted, &mut violations);
     if violations.is_empty() {
-        persistent_disk_conflicts(&pool, &deployment, &mut violations).await;
+        boot_volume_conflicts(&pool, &deployment, &mut violations).await;
     }
     if !violations.is_empty() {
         return violations.into_response();
@@ -1842,14 +1862,11 @@ pub(crate) async fn deploy(
                 let is_job = deployment.kind == "job";
 
                 // A rolling update boots the new VM before stopping the old
-                // one: both would use the same persistent disk. That holds when
-                // the disk is persistent on either side: turning the option off
-                // would otherwise copy the image while the old VM still writes it.
-                let persistent = |config: &Option<DeploymentConfig>| {
-                    config.as_ref().is_some_and(|c| c.persistent_disk)
-                };
-                let uses_persistent_disk = persistent(&deployment.config)
-                    || deployments_list.iter().any(|d| persistent(&d.config));
+                // one: both would use the same boot volume. That holds when
+                // either side boots on a volume: dropping it would otherwise
+                // start the new VM while the old one still writes the volume.
+                let uses_boot_volume = deployment.boot_volume().is_some()
+                    || deployments_list.iter().any(|d| d.boot_volume().is_some());
 
                 // Rolling update: keep old deployment running if conditions are met
                 if !force
@@ -1858,7 +1875,7 @@ pub(crate) async fn deploy(
                     && deployments_list.len() == 1
                     && !publishes_host_port
                     && !uses_host_network
-                    && !uses_persistent_disk
+                    && !uses_boot_volume
                 {
                     let existing = &deployments_list[0];
                     info!(
@@ -1889,8 +1906,8 @@ pub(crate) async fn deploy(
                         "multiple_active_deployments"
                     } else if uses_host_network {
                         "host_network"
-                    } else if uses_persistent_disk {
-                        "persistent_disk"
+                    } else if uses_boot_volume {
+                        "boot_volume"
                     } else {
                         "host_port_published"
                     });
@@ -2014,8 +2031,8 @@ pub(crate) async fn deploy(
                 "Replaced {} immediately because it runs on the host's network — rolling update would collide on the ports it binds (it creates the new container before stopping the old), so Ring recreated it instead (brief downtime)",
                 replaced
             ),
-            "persistent_disk" => format!(
-                "Replaced {} immediately because it boots on a persistent disk: a rolling update would boot the new VM on the disk while the old one still writes it, so Ring recreated it instead (brief downtime)",
+            "boot_volume" => format!(
+                "Replaced {} immediately because it boots on a volume: a rolling update would boot the new VM on the volume while the old one still writes it, so Ring recreated it instead (brief downtime)",
                 replaced
             ),
             other => format!("Replaced {} immediately ({})", replaced, other),
@@ -6001,16 +6018,15 @@ mod tests {
         );
     }
 
-    /// A test app with the `ring` namespace at the `privileged` level: a
-    /// persistent disk reaches a host file, which lower levels refuse outside
-    /// the allowed host paths.
-    async fn persistent_app() -> (sqlx::SqlitePool, axum::Router) {
+    /// A test app with the `ring` namespace at the `privileged` level, which
+    /// lets a VM boot from any image.
+    async fn vm_app() -> (sqlx::SqlitePool, axum::Router) {
         let app = TestApp::anonymous().await;
         app.namespace_at("ring", SecurityLevel::Privileged).await;
         (app.pool.clone(), app.router())
     }
 
-    async fn persistent_disk_response(
+    async fn deploy_response(
         server: &TestServer,
         token: &str,
         body: serde_json::Value,
@@ -6033,112 +6049,180 @@ mod tests {
         (status, codes, body)
     }
 
-    fn persistent_vm(name: &str, image: &str) -> serde_json::Value {
+    fn vm_on_volume(name: &str, volume: &str) -> serde_json::Value {
         json!({
             "runtime": "cloud-hypervisor",
             "name": name,
             "namespace": "ring",
-            "image": image,
-            "config": { "persistent_disk": true }
+            "image": "/tmp/base.raw",
+            "config": { "boot_volume": volume }
         })
     }
 
     #[tokio::test]
-    async fn create_accepts_a_persistent_disk_on_the_vm_runtimes_and_returns_it() {
-        let (_, app) = persistent_app().await;
+    async fn create_accepts_a_boot_volume_on_the_vm_runtimes_and_returns_it() {
+        let (_, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
         let (status, codes, body) =
-            persistent_disk_response(&server, &token, persistent_vm("vm", "/tmp/vm.raw")).await;
+            deploy_response(&server, &token, vm_on_volume("vm", "vm-root")).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
-        assert_eq!(body["config"]["persistent_disk"], true);
+        assert_eq!(body["config"]["boot_volume"], "vm-root");
 
         // Firecracker reads the image to rule out a squashfs: it exists.
-        let dir = std::env::temp_dir().join(format!("ring-pdisk-fc-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ring-boot-volume-fc-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let image = dir.join("fc.ext4");
         std::fs::write(&image, b"an ext4 image").unwrap();
-        let mut firecracker = persistent_vm("fc", image.to_str().unwrap());
+        let mut firecracker = vm_on_volume("fc", "fc-root");
         firecracker["runtime"] = json!("firecracker");
-        let (status, codes, _) = persistent_disk_response(&server, &token, firecracker).await;
+        firecracker["image"] = json!(image.to_str().unwrap());
+        let (status, codes, _) = deploy_response(&server, &token, firecracker).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
     }
 
     #[tokio::test]
-    async fn create_rejects_a_persistent_disk_on_a_container_runtime() {
-        let (_, app) = persistent_app().await;
+    async fn create_rejects_a_boot_volume_on_a_container_runtime() {
+        let (_, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
-        let mut body = persistent_vm("web", "nginx:1.25");
+        let mut body = vm_on_volume("web", "web-root");
         body["runtime"] = json!("docker");
-        let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+        body["image"] = json!("nginx:1.25");
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            codes.contains(&"deployment.config.persistent_disk.runtime_unsupported".to_string()),
+            codes.contains(&"deployment.config.boot_volume.runtime_unsupported".to_string()),
             "{codes:?}"
         );
     }
 
     #[tokio::test]
-    async fn create_rejects_a_persistent_disk_shared_by_replicas_or_autoscaled() {
-        let (_, app) = persistent_app().await;
+    async fn create_rejects_a_boot_volume_that_is_no_volume_name() {
+        let (_, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
-        let mut body = persistent_vm("vm", "/tmp/vm.raw");
+        for name in ["..", "a/b", "Root"] {
+            let (status, codes, _) =
+                deploy_response(&server, &token, vm_on_volume("vm", name)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+            assert!(
+                codes.contains(&"deployment.config.boot_volume.format".to_string()),
+                "{name}: {codes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_persistent_disk_which_boot_volume_replaced() {
+        let (_, app) = vm_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+
+        let mut body = vm_on_volume("vm", "vm-root");
+        body["config"] = json!({ "persistent_disk": true });
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            codes,
+            vec!["deployment.config.persistent_disk.removed".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_boot_volume_name_too_long_for_its_disk_file() {
+        let (_, app) = vm_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+
+        let (status, codes, _) =
+            deploy_response(&server, &token, vm_on_volume("vm", &"a".repeat(201))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            codes.contains(&"deployment.config.boot_volume.format".to_string()),
+            "{codes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_boot_volume_shared_by_replicas_or_autoscaled() {
+        let (_, app) = vm_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+
+        let mut body = vm_on_volume("vm", "vm-root");
         body["replicas"] = json!(2);
         body["autoscale"] = json!({"min": 1, "max": 3, "target_cpu": 70});
-        let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            codes.contains(&"deployment.replicas.persistent_disk_conflict".to_string()),
+            codes.contains(&"deployment.replicas.boot_volume_conflict".to_string()),
             "{codes:?}"
         );
         assert!(
-            codes.contains(&"deployment.autoscale.persistent_disk_conflict".to_string()),
+            codes.contains(&"deployment.autoscale.boot_volume_conflict".to_string()),
             "{codes:?}"
         );
     }
 
     #[tokio::test]
-    async fn create_rejects_a_persistent_disk_another_deployment_boots_on() {
-        let (_, app) = persistent_app().await;
+    async fn create_rejects_a_boot_volume_another_deployment_boots_on() {
+        let (_, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
         let (status, _, _) =
-            persistent_disk_response(&server, &token, persistent_vm("first", "/tmp/shared.raw"))
-                .await;
+            deploy_response(&server, &token, vm_on_volume("first", "shared")).await;
         assert_eq!(status, StatusCode::CREATED);
 
         let (status, codes, _) =
-            persistent_disk_response(&server, &token, persistent_vm("second", "/tmp/shared.raw"))
-                .await;
+            deploy_response(&server, &token, vm_on_volume("second", "shared")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            codes.contains(&"deployment.image.persistent_disk_in_use".to_string()),
+            codes.contains(&"deployment.config.boot_volume.in_use".to_string()),
             "{codes:?}"
         );
 
         // Redeploying the holder itself is not a conflict.
         let (status, codes, _) =
-            persistent_disk_response(&server, &token, persistent_vm("first", "/tmp/shared.raw"))
-                .await;
+            deploy_response(&server, &token, vm_on_volume("first", "shared")).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
     }
 
     #[tokio::test]
-    async fn turning_persistent_disk_off_still_recreates_instead_of_rolling() {
-        let (pool, app) = persistent_app().await;
+    async fn create_rejects_a_boot_volume_that_is_not_a_block_volume() {
+        let (_, app) = vm_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        server
+            .post("/volumes")
+            .add_header("Authorization", format!("Bearer {}", token))
+            .json(&json!({ "namespace": "ring", "name": "files", "backend_type": "directory" }))
+            .await
+            .assert_status(StatusCode::CREATED);
+
+        let (status, codes, _) =
+            deploy_response(&server, &token, vm_on_volume("vm", "files")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            codes.contains(&"deployment.config.boot_volume.not_block".to_string()),
+            "{codes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_boot_volume_still_recreates_instead_of_rolling() {
+        let (pool, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
-        let mut body = persistent_vm("db", "/tmp/db-off.raw");
+        let mut body = vm_on_volume("db", "db-root");
         body["health_checks"] = json!([{"type": "tcp", "port": 5432, "interval": "10s", "timeout": "5s", "on_failure": "restart"}]);
-        let (status, codes, first) = persistent_disk_response(&server, &token, body.clone()).await;
+        let (status, codes, first) = deploy_response(&server, &token, body.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         sqlx::query("UPDATE deployment SET status = 'running' WHERE id = ?")
             .bind(first["id"].as_str().unwrap())
@@ -6146,85 +6230,32 @@ mod tests {
             .await
             .unwrap();
 
-        // The new version copies the image again: it must not boot while the
-        // old VM still writes the disk.
+        // The new version boots on a copy of the image: it must not start
+        // while the old VM still writes its volume.
         body["config"] = json!({});
-        let (status, codes, second) = persistent_disk_response(&server, &token, body).await;
+        let (status, codes, second) = deploy_response(&server, &token, body).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert!(second["parent_id"].is_null(), "must not roll: {second}");
     }
 
     #[tokio::test]
-    async fn create_rejects_a_private_copy_of_a_disk_another_vm_boots_on() {
-        let (_, app) = persistent_app().await;
-        let token = login(app.clone(), "admin", "changeme").await;
-        let server = TestServer::new(app);
-
-        let (status, _, _) =
-            persistent_disk_response(&server, &token, persistent_vm("db", "/tmp/live.raw")).await;
-        assert_eq!(status, StatusCode::CREATED);
-
-        // Copying the disk while the other VM writes it gives an inconsistent copy.
-        let mut copy = persistent_vm("reader", "/tmp/live.raw");
-        copy["config"] = json!({});
-        let (status, codes, _) = persistent_disk_response(&server, &token, copy).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(
-            codes.contains(&"deployment.image.persistent_disk_in_use".to_string()),
-            "{codes:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn create_rejects_another_name_for_a_disk_in_use() {
-        let dir = std::env::temp_dir().join(format!("ring-pdisk-api-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let disk = dir.join("disk.raw");
-        let alias = dir.join("alias.raw");
-        std::fs::write(&disk, b"guest data").unwrap();
-        std::fs::hard_link(&disk, &alias).unwrap();
-
-        let (_, app) = persistent_app().await;
-        let token = login(app.clone(), "admin", "changeme").await;
-        let server = TestServer::new(app);
-        let (status, _, _) = persistent_disk_response(
-            &server,
-            &token,
-            persistent_vm("first", disk.to_str().unwrap()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let (status, codes, _) = persistent_disk_response(
-            &server,
-            &token,
-            persistent_vm("second", alias.to_str().unwrap()),
-        )
-        .await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(
-            codes.contains(&"deployment.image.persistent_disk_in_use".to_string()),
-            "{codes:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn create_rejects_a_squashfs_persistent_disk_on_firecracker() {
-        let dir = std::env::temp_dir().join(format!("ring-pdisk-sqfs-{}", Uuid::new_v4()));
+    async fn create_rejects_a_squashfs_image_for_a_boot_volume_on_firecracker() {
+        let dir = std::env::temp_dir().join(format!("ring-boot-volume-sqfs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let image = dir.join("rootfs.squashfs");
         std::fs::write(&image, b"hsqs and the rest of a squashfs").unwrap();
 
-        let (_, app) = persistent_app().await;
+        let (_, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
-        let mut body = persistent_vm("fc", image.to_str().unwrap());
+        let mut body = vm_on_volume("fc", "fc-root");
         body["runtime"] = json!("firecracker");
-        let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+        body["image"] = json!(image.to_str().unwrap());
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            codes.contains(&"deployment.image.persistent_disk_read_only".to_string()),
+            codes.contains(&"deployment.image.boot_volume_read_only".to_string()),
             "{codes:?}"
         );
     }
@@ -6244,10 +6275,11 @@ mod tests {
         let app = app.router();
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
-        let mut body = persistent_vm("fc", image.to_str().unwrap());
+        let mut body = vm_on_volume("fc", "fc-root");
         body["runtime"] = json!("firecracker");
+        body["image"] = json!(image.to_str().unwrap());
         body["config"]["cloud_init"] = json!({ "hostname": "fc" });
-        let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(codes, vec!["deployment.image.forbidden".to_string()]);
@@ -6258,8 +6290,9 @@ mod tests {
         let app = new_test_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
-        let (status, codes, _) =
-            persistent_disk_response(&server, &token, persistent_vm("vm", "/etc/shadow")).await;
+        let mut body = vm_on_volume("vm", "vm-root");
+        body["image"] = json!("/etc/shadow");
+        let (status, codes, _) = deploy_response(&server, &token, body).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
             codes.contains(&"deployment.image.forbidden".to_string()),
@@ -6268,16 +6301,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_disk_forces_recreate_instead_of_rolling() {
-        let (pool, app) = persistent_app().await;
+    async fn a_boot_volume_forces_recreate_instead_of_rolling() {
+        let (pool, app) = vm_app().await;
         let token = login(app.clone(), "admin", "changeme").await;
         let server = TestServer::new(app);
 
         // Health checks and a single active deployment: rolling would apply,
-        // but both VMs would boot on the same disk.
-        let mut body = persistent_vm("db", "/tmp/db.raw");
+        // but both VMs would boot on the same volume.
+        let mut body = vm_on_volume("db", "db-root");
         body["health_checks"] = json!([{"type": "tcp", "port": 5432, "interval": "10s", "timeout": "5s", "on_failure": "restart"}]);
-        let (status, codes, first) = persistent_disk_response(&server, &token, body.clone()).await;
+        let (status, codes, first) = deploy_response(&server, &token, body.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         let first_id = first["id"].as_str().unwrap().to_string();
         sqlx::query("UPDATE deployment SET status = 'running' WHERE id = ?")
@@ -6286,7 +6319,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (status, codes, second) = persistent_disk_response(&server, &token, body).await;
+        let (status, codes, second) = deploy_response(&server, &token, body).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert!(second["parent_id"].is_null(), "must not roll: {second}");
 
@@ -6305,7 +6338,7 @@ mod tests {
         .await
         .expect("recreate event must be logged");
         assert!(
-            event.0.contains("persistent disk"),
+            event.0.contains("boots on a volume"),
             "got message: {}",
             event.0
         );
@@ -6335,7 +6368,7 @@ mod tests {
             "user_data": "#cloud-config\npackages: [htop]\n"
         });
         let (status, codes, body) =
-            persistent_disk_response(&server, &token, vm_with_cloud_init(cloud_init.clone())).await;
+            deploy_response(&server, &token, vm_with_cloud_init(cloud_init.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert_eq!(body["config"]["cloud_init"], cloud_init);
     }
@@ -6425,8 +6458,7 @@ mod tests {
         let server = TestServer::new(app);
         let units = json!(["app.service", "worker@1.service"]);
         let (status, codes, body) =
-            persistent_disk_response(&server, &token, vm_with_environment_units(units.clone()))
-                .await;
+            deploy_response(&server, &token, vm_with_environment_units(units.clone())).await;
         assert_eq!(status, StatusCode::CREATED, "{codes:?}");
         assert_eq!(body["config"]["environment_units"], units);
     }
@@ -6480,7 +6512,7 @@ mod tests {
             ),
         ];
         for (body, code) in cases {
-            let (status, codes, _) = persistent_disk_response(&server, &token, body).await;
+            let (status, codes, _) = deploy_response(&server, &token, body).await;
             assert_eq!(
                 status,
                 StatusCode::UNPROCESSABLE_ENTITY,

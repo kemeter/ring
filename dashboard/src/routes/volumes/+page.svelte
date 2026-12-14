@@ -10,7 +10,7 @@
   let form = $state({
     namespace: 'default',
     name: '',
-    backend_type: 'local' as 'local' | 'directory',
+    backend_type: 'local' as 'local' | 'directory' | 'block',
     sizeMib: null as number | null
   });
 
@@ -79,6 +79,7 @@
           <select bind:value={form.backend_type}>
             <option value="local">local (Docker volume)</option>
             <option value="directory">directory (host directory)</option>
+            <option value="block">block (VM boot disk)</option>
           </select>
         </label>
         <label class="field">

@@ -137,9 +137,10 @@ struct DeploymentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restart_interval: Option<String>,
 
-    /// VM runtimes only: boot on the image itself and keep it across instances.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    persistent_disk: bool,
+    /// VM runtimes only: the `block` volume the VM boots on, filled from the
+    /// image on the first boot and kept across instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_volume: Option<String>,
 
     /// VM runtimes only: hostname, users, SSH keys and a cloud-config for the
     /// guest. Passed through as written: the server validates it.
@@ -1170,7 +1171,7 @@ deployments:
       image_pull_secret: registry
       stop_timeout: 30
       restart_interval: 24h
-      persistent_disk: true
+      boot_volume: api-root
       cloud_init:
         hostname: api
         ssh_authorized_keys: ["ssh-ed25519 AAAA"]

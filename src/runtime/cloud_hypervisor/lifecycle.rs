@@ -758,8 +758,16 @@ impl CloudHypervisorLifecycle {
         // Opened once and checked against what admission allowed: everything
         // below reads the image through this open file, never by its path
         // again (see `VmImage`). Permanent when missing: the operator must fix
-        // the deployment.
-        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
+        // the deployment. A VM with a boot volume opens the volume instead,
+        // once the cheap checks below passed: its image is only read to fill
+        // a new volume.
+        let image = match deployment.boot_volume() {
+            None => Some(VmImage::open(
+                &deployment.image,
+                &deployment.admitted_image,
+            )?),
+            Some(_) => None,
+        };
 
         // Pre-check every published port before doing any expensive work
         // (image copy, virtiofsd spawn, VM boot). Mirrors docker compose's
@@ -791,14 +799,19 @@ impl CloudHypervisorLifecycle {
         }
 
         let instance_image = self.instance_image_path(instance_id);
-        let persistent = deployment
-            .config
-            .as_ref()
-            .is_some_and(|c| c.persistent_disk);
-        let disk_path = if persistent {
-            // The VM boots on the image itself, which it inherits open. The
-            // link records which instance holds the disk; teardown removes it
-            // without touching the disk.
+        let (image, on_volume) = match image {
+            Some(image) => (image, false),
+            None => {
+                let socket_dir = Path::new(&self.config.socket_dir);
+                let volume =
+                    crate::hypervisor::boot_volume::open(deployment, socket_dir, ".raw").await?;
+                (volume, true)
+            }
+        };
+        let disk_path = if on_volume {
+            // The VM boots on its volume, which it inherits open. The link
+            // records which instance holds the volume; teardown removes it
+            // without touching the volume.
             crate::hypervisor::persistent_disk::attach(&image, &instance_image, ".raw")?;
             image.inherited_path()
         } else {
@@ -819,7 +832,7 @@ impl CloudHypervisorLifecycle {
         if let Some(seccomp) = &self.config.seccomp {
             command.arg("--seccomp").arg(seccomp);
         }
-        if persistent {
+        if on_volume {
             image.pass_to(&mut command);
         }
         let mut child = command
@@ -985,7 +998,7 @@ impl CloudHypervisorLifecycle {
         // Build the disk list. The main rootfs is always there. A cidata ISO
         // is attached whenever there's something for cloud-init to do (env
         // vars, virtio-fs mounts, a static network config) and on every boot
-        // of a persistent disk (see `seed_needed`).
+        // of a boot volume (see `seed_needed`).
         let mut disks = vec![DiskConfig {
             path: disk_path,
             readonly: Some(false),
@@ -1699,6 +1712,17 @@ fn parse_resources(deployment: &Deployment) -> (u32, u32) {
 
 #[async_trait]
 impl RuntimeLifecycle for CloudHypervisorLifecycle {
+    /// The disk of a `block` volume, which VMs boot on. A `directory`
+    /// volume's files are left in place, as they always were.
+    async fn remove_volume(
+        &self,
+        name: &str,
+        namespace: &str,
+    ) -> Result<crate::hypervisor::lifecycle_trait::VolumeRemoval, String> {
+        let socket_dir = Path::new(&self.config.socket_dir);
+        crate::hypervisor::boot_volume::remove(socket_dir, namespace, name, ".raw")
+    }
+
     async fn list_instances(&self, deployment_id: String, status: &str) -> Vec<String> {
         match ch_states_for_status(status) {
             Some(states) => self.scan_instances(&deployment_id, &states).await,
@@ -1974,6 +1998,7 @@ mod tests {
     fn parse_resources_defaults() {
         let deployment = Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -2016,6 +2041,7 @@ mod tests {
     fn parse_resources_with_limits() {
         let deployment = Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "test".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -2228,6 +2254,7 @@ mod tests {
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,

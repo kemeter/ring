@@ -333,10 +333,14 @@ Environment values support two forms:
 | `volumes[i].type: bind` needs a `privileged` namespace                        | `deployment.volumes.bind.forbidden`                        |
 | A `restricted` namespace needs `config.user.id`, other than `0`, on a container runtime | `deployment.config.user.id.required` / `deployment.config.user.id.root_forbidden` |
 | `config.restart_interval` must be at least `5m`                               | `deployment.config.restart_interval.too_short`             |
-| `config.persistent_disk` is cloud-hypervisor/firecracker-only                 | `deployment.config.persistent_disk.runtime_unsupported`    |
-| `config.persistent_disk` needs `replicas: 1` and no `autoscale`               | `deployment.replicas.persistent_disk_conflict` / `deployment.autoscale.persistent_disk_conflict` |
-| `config.persistent_disk` refuses a disk another active VM deployment uses     | `deployment.image.persistent_disk_in_use`                  |
-| `config.persistent_disk` refuses a squashfs image on firecracker              | `deployment.image.persistent_disk_read_only`               |
+| `config.boot_volume` is cloud-hypervisor/firecracker-only                     | `deployment.config.boot_volume.runtime_unsupported`        |
+| `config.boot_volume` must be a volume name of at most 200 characters          | `deployment.config.boot_volume.format`                     |
+| `config.boot_volume` refused when its use could not be checked                | `deployment.config.boot_volume.unverified`                 |
+| `config.persistent_disk` was replaced by `config.boot_volume`                 | `deployment.config.persistent_disk.removed`                |
+| `config.boot_volume` needs `replicas: 1` and no `autoscale`                   | `deployment.replicas.boot_volume_conflict` / `deployment.autoscale.boot_volume_conflict` |
+| `config.boot_volume` refuses a volume another active deployment boots on      | `deployment.config.boot_volume.in_use`                     |
+| `config.boot_volume` refuses a volume that is not a `block` volume            | `deployment.config.boot_volume.not_block`                  |
+| `config.boot_volume` refuses a squashfs image on firecracker                  | `deployment.image.boot_volume_read_only`                   |
 | A VM `image` below `privileged` must lie under `allowed_image_paths` (real path) | `deployment.image.forbidden`                         |
 | `volumes[i].source` of a named volume must be a volume name (no `/`, no `..`) | `invalid_volume_name`                                       |
 | `volumes[i].destination` must be an absolute path without control characters | `invalid_destination`                                       |
@@ -731,19 +735,6 @@ Returns the same shape as a list entry. Values are never returned.
 }
 ```
 
-## VM disks
-
-Configure [VM disk storage](/documentation/reference/config-toml#serverdisks) before using these endpoints. A PAT needs `disks:read` for listing and `disks:write` for changes, in addition to access to the namespace in the URL.
-
-| Request | Body | Result |
-|---|---|---|
-| `GET /disks/{namespace}` | | List disks by name with their host path, size in bytes and IDs of deployments referencing them in the namespace |
-| `POST /disks/{namespace}` | `{"name":"guest","size_bytes":8589934592}` | Create an empty sparse raw disk and return it with status 201 |
-| `PATCH /disks/{namespace}/{name}` | `{"size_bytes":17179869184}` | Grow a detached raw disk and return its updated size |
-| `DELETE /disks/{namespace}/{name}` | | Delete a detached, unreferenced disk and return status 204 |
-
-Pass `"base_image":"ubuntu"` on creation to copy `ubuntu.raw` from the configured base image directory. The requested size must be at least as large as the image. Use the returned `path` as the deployment's `image` and set `config.persistent_disk` to `true`. Only a deployment in the disk's namespace can use a managed disk. Ring returns 409 for conflicting changes such as shrinking a disk, growing an attached disk or deleting one still referenced by a deployment.
-
 ## Volumes
 
 Volumes are first-class, per-namespace storage entities. A deployment that mounts a named volume auto-registers it, so every volume is traceable to the namespace and deployment that own it. Volumes are provisioned with Ring labels (`ring.managed`, `ring.namespace`, `ring.deployment`) on the underlying driver.
@@ -762,7 +753,7 @@ Durability of a named volume is a property of the host filesystem (for the Docke
 }
 ```
 
-`backend_type` defaults to `local` (the Docker named-volume driver); `directory` selects the Cloud Hypervisor virtiofs directory backend. `size` is an optional byte hint and is not enforced as a quota today.
+`backend_type` defaults to `local` (the Docker named-volume driver); `directory` selects the Cloud Hypervisor virtiofs directory backend; `block` is a disk a VM boots on ([`config.boot_volume`](/documentation/reference/manifest#boot_volume-keep-a-vms-disk)). A `block` volume's name is at most 200 characters, and its `size` is the size in bytes the disk is grown to when its first boot fills it from the image; elsewhere it is an optional hint, not enforced as a quota.
 
 **Response:** `201 Created`
 
@@ -826,8 +817,10 @@ Returns the same shape as a list entry.
 
 **Errors:**
 
+The disk of a `block` volume goes with it, once no VM boots on it.
+
 - `404 Not Found`: volume does not exist
-- `409 Conflict`: volume is referenced by active deployments. Body lists them:
+- `409 Conflict`: volume is referenced by active deployments, a VM booting on it included. Body lists them:
 
 ```json
 {

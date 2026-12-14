@@ -20,8 +20,9 @@ use std::collections::HashMap;
 use validator::Validate;
 
 /// Backends a volume can be provisioned on. `local` is the Docker named-volume
-/// driver; `directory` is the Cloud Hypervisor virtiofs directory backend.
-const ALLOWED_BACKENDS: &[&str] = &["local", "directory"];
+/// driver; `directory` is the Cloud Hypervisor virtiofs directory backend;
+/// `block` is a disk a VM boots on (`config.boot_volume`).
+const ALLOWED_BACKENDS: &[&str] = &["local", "directory", "block"];
 
 #[derive(Deserialize, Serialize, Debug, Clone, Validate, utoipa::ToSchema)]
 pub(crate) struct VolumeInput {
@@ -53,7 +54,9 @@ pub(crate) struct VolumeInput {
         )
     )]
     name: String,
-    /// Optional size hint in bytes. Not enforced as a quota today.
+    /// Optional size in bytes. A `block` volume is grown to it when it is
+    /// filled, on the first boot of the VM booting on it; elsewhere a hint,
+    /// not enforced as a quota.
     #[serde(default)]
     size: Option<i64>,
     /// Storage backend. Defaults to `local` when omitted.
@@ -110,6 +113,17 @@ pub(crate) async fn create(
                 "backend_type '{}' is not supported (expected one of: {})",
                 backend_type,
                 ALLOWED_BACKENDS.join(", ")
+            ),
+        );
+    }
+
+    if backend_type == "block" && !crate::hypervisor::boot_volume::is_name(&input.name) {
+        return problem_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Unprocessable Entity",
+            format!(
+                "a block volume name is at most {} characters",
+                crate::hypervisor::boot_volume::NAME_MAX
             ),
         );
     }
@@ -264,6 +278,21 @@ mod tests {
             .await;
 
         assert_eq!(response.status_code(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn create_block_volume_with_a_name_too_long_for_its_disk_file_returns_422() {
+        let app = new_test_app().await;
+        let token = login(app.clone(), "admin", "changeme").await;
+        let server = TestServer::new(app);
+        create_namespace(&server, &token, "vms").await;
+
+        let response = server
+            .post("/volumes")
+            .add_header("Authorization", format!("Bearer {}", token))
+            .json(&json!({ "namespace": "vms", "name": "a".repeat(201), "backend_type": "block" }))
+            .await;
+        assert_eq!(response.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

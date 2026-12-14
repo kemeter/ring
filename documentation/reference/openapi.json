@@ -190,33 +190,16 @@
         ],
         "type": "object"
       },
-      "CreateDisk": {
+      "DeploymentConfig": {
         "additionalProperties": false,
         "properties": {
-          "base_image": {
+          "boot_volume": {
+            "description": "VM runtimes only: the `block` volume of the namespace the VM boots on,\ninstead of a private copy of `image`. The first boot fills the volume\nwith `image`, grown to the volume's `size`; every later one boots on\nthe volume as the guest left it, so its writes survive a stop, a crash\nor a redeploy. One instance at a time can use the volume.",
             "type": [
               "string",
               "null"
             ]
           },
-          "name": {
-            "type": "string"
-          },
-          "size_bytes": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "name",
-          "size_bytes"
-        ],
-        "type": "object"
-      },
-      "DeploymentConfig": {
-        "additionalProperties": false,
-        "properties": {
           "cloud_init": {
             "oneOf": [
               {
@@ -252,10 +235,6 @@
               "null"
             ],
             "writeOnly": true
-          },
-          "persistent_disk": {
-            "description": "VM runtimes only: boot on `image` itself instead of a private copy, and\nkeep it when the instance goes, so the guest's writes survive a stop, a\ncrash or a redeploy. One instance at a time can use the disk. Omitted\nfrom responses when `false`.",
-            "type": "boolean"
           },
           "restart_interval": {
             "description": "Age after which Ring replaces an instance, one at a time, e.g. `\"24h\"`.\nFor processes that leak without ever failing a health check. Absent,\ninstances run until they stop on their own.",
@@ -831,34 +810,6 @@
           "destination",
           "driver",
           "permission"
-        ],
-        "type": "object"
-      },
-      "Disk": {
-        "properties": {
-          "deployments": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "name": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
-          },
-          "size_bytes": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "name",
-          "path",
-          "size_bytes",
-          "deployments"
         ],
         "type": "object"
       },
@@ -1625,20 +1576,6 @@
         ],
         "type": "string"
       },
-      "ResizeDisk": {
-        "additionalProperties": false,
-        "properties": {
-          "size_bytes": {
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "size_bytes"
-        ],
-        "type": "object"
-      },
       "Resource": {
         "additionalProperties": false,
         "properties": {
@@ -2251,7 +2188,7 @@
             "type": "string"
           },
           "size": {
-            "description": "Optional size hint in bytes. Not enforced as a quota today.",
+            "description": "Optional size in bytes. A `block` volume is grown to it when it is\nfilled, on the first boot of the VM booting on it; elsewhere a hint,\nnot enforced as a quota.",
             "format": "int64",
             "type": [
               "integer",
@@ -3771,331 +3708,6 @@
         },
         "tags": [
           "deployments"
-        ]
-      }
-    },
-    "/disks/{namespace}": {
-      "get": {
-        "operationId": "listDisks",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "namespace",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/Disk"
-                  },
-                  "type": "array"
-                }
-              }
-            },
-            "description": "The namespace's disks"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "Missing, invalid or revoked token"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "The token lacks the `disks:read` scope, or access to the namespace involved"
-          }
-        },
-        "tags": [
-          "disks"
-        ]
-      },
-      "post": {
-        "operationId": "createDisk",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "namespace",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateDisk"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Disk"
-                }
-              }
-            },
-            "description": "The disk"
-          },
-          "400": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The body is not JSON"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "Missing, invalid or revoked token"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
-          },
-          "409": {
-            "description": "A disk of that name exists"
-          },
-          "413": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The body is over 2 MiB"
-          },
-          "415": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The `Content-Type` is not JSON"
-          },
-          "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "A field is missing, invalid or unknown"
-          }
-        },
-        "tags": [
-          "disks"
-        ]
-      }
-    },
-    "/disks/{namespace}/{name}": {
-      "delete": {
-        "operationId": "deleteDisk",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "namespace",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Disk file name",
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Deleted"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "Missing, invalid or revoked token"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
-          },
-          "404": {
-            "description": "Not found"
-          },
-          "409": {
-            "description": "A deployment uses the disk"
-          }
-        },
-        "tags": [
-          "disks"
-        ]
-      },
-      "patch": {
-        "operationId": "resizeDisk",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "namespace",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Disk file name",
-            "in": "path",
-            "name": "name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ResizeDisk"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Disk"
-                }
-              }
-            },
-            "description": "The disk"
-          },
-          "400": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The body is not JSON"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "Missing, invalid or revoked token"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorMessage"
-                }
-              }
-            },
-            "description": "The token lacks the `disks:write` scope, or access to the namespace involved"
-          },
-          "404": {
-            "description": "Not found"
-          },
-          "409": {
-            "description": "A running deployment uses the disk"
-          },
-          "413": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The body is over 2 MiB"
-          },
-          "415": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "The `Content-Type` is not JSON"
-          },
-          "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            },
-            "description": "A field is missing, invalid or unknown"
-          }
-        },
-        "tags": [
-          "disks"
         ]
       }
     },

@@ -245,12 +245,19 @@ pub(crate) struct DeploymentConfig {
     /// instances run until they stop on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) restart_interval: Option<String>,
-    /// VM runtimes only: boot on `image` itself instead of a private copy, and
-    /// keep it when the instance goes, so the guest's writes survive a stop, a
-    /// crash or a redeploy. One instance at a time can use the disk. Omitted
-    /// from responses when `false`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) persistent_disk: bool,
+    /// VM runtimes only: the `block` volume of the namespace the VM boots on,
+    /// instead of a private copy of `image`. The first boot fills the volume
+    /// with `image`, grown to the volume's `size`; every later one boots on
+    /// the volume as the guest left it, so its writes survive a stop, a crash
+    /// or a redeploy. One instance at a time can use the volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_volume: Option<String>,
+    /// The setting `boot_volume` replaced, read only to refuse it: a
+    /// deployment stored with it would otherwise boot on a private copy of its
+    /// image and lose what the guest writes. Never written nor documented.
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    pub(crate) persistent_disk: Option<serde_json::Value>,
     /// VM runtimes only: what cloud-init sets up in the guest besides the
     /// environment, mounts and network Ring configures (hostname, users, SSH
     /// keys, a cloud-config of the user's own).
@@ -684,6 +691,12 @@ pub(crate) struct Deployment {
     /// Never stored nor returned.
     #[serde(skip)]
     pub(crate) admitted_image: crate::models::security_level::AdmittedImage,
+    /// The size in bytes of the boot volume (`config.boot_volume`), as its
+    /// volume declares it, set by the scheduler before a start. `None` keeps
+    /// the size of the image the volume is filled with. Never stored nor
+    /// returned.
+    #[serde(skip)]
+    pub(crate) boot_volume_size: Option<u64>,
 }
 
 /// The last crash or refused start of a deployment that still has instances
@@ -722,6 +735,11 @@ pub(crate) struct Stored {
 }
 
 impl Deployment {
+    /// The volume the VM boots on, `config.boot_volume`, if it has one.
+    pub(crate) fn boot_volume(&self) -> Option<&str> {
+        self.config.as_ref().and_then(|c| c.boot_volume.as_deref())
+    }
+
     /// Move to `status`, which carries no reason.
     pub(crate) fn set_status(&mut self, status: DeploymentStatus) {
         self.status = status;
@@ -911,6 +929,7 @@ impl From<DeploymentRow> for Deployment {
         let id = row.id;
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1421,22 +1440,28 @@ pub(crate) async fn find_referencing_volume(
     // that is actually `type == "volume"` with this source. Scoped to live
     // deployments — deleting a volume a stopped/failed deployment once used is
     // fine.
+    // A VM booting on the volume (`config.boot_volume`) references it too.
     let pattern = format!("%\"source\":\"{}\"%", volume_name);
+    let boot_pattern = format!("%\"boot_volume\":\"{}\"%", volume_name);
     let sql = format!(
-        "SELECT {} FROM deployment WHERE namespace = ? AND volumes LIKE ? AND status NOT IN ('deleted', 'completed', 'failed')",
+        "SELECT {} FROM deployment WHERE namespace = ? AND (volumes LIKE ? OR config LIKE ?) AND status NOT IN ('deleted', 'completed', 'failed')",
         SELECT_COLUMNS
     );
 
     let rows = sqlx::query_as::<_, DeploymentRow>(sqlx::AssertSqlSafe(sql))
         .bind(namespace)
         .bind(&pattern)
+        .bind(&boot_pattern)
         .fetch_all(pool)
         .await?;
 
     let referencing = rows
         .into_iter()
         .map(Deployment::from)
-        .filter(|deployment| deployment_mounts_named_volume(&deployment.volumes, volume_name))
+        .filter(|deployment| {
+            deployment_mounts_named_volume(&deployment.volumes, volume_name)
+                || deployment.boot_volume() == Some(volume_name)
+        })
         .collect();
 
     Ok(referencing)
@@ -1497,7 +1522,7 @@ pub(crate) async fn delete_batch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -1692,9 +1717,10 @@ mod tests {
         pool
     }
 
-    fn worker(id: &str, restart_count: u32) -> Deployment {
+    pub(crate) fn worker(id: &str, restart_count: u32) -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.to_string(),
             created_at: chrono::Utc::now().to_string(),
             updated_at: None,

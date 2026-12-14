@@ -1,8 +1,8 @@
-//! Persistent disks for the VM runtimes (`config.persistent_disk`).
+//! The disk a VM boots on in place: its boot volume (`config.boot_volume`).
 //!
 //! A VM normally boots on a private copy of its image, kept in the socket
-//! directory as `<instance>.<ext>` and removed with the instance. A persistent
-//! disk takes the place of that copy as a symbolic link to the image: every
+//! directory as `<instance>.<ext>` and removed with the instance. A boot
+//! volume takes the place of that copy as a symbolic link to the volume: every
 //! path that finds, names or cleans up an instance by that file keeps working,
 //! and removing the instance removes the link, never the disk it points to.
 //!
@@ -93,14 +93,15 @@ pub(crate) fn record_path(instance_disk: &Path, extension: &str) -> std::path::P
 }
 
 /// Link `instance_disk` (the instance's disk path in the socket directory,
-/// ending in `extension`, such as `.raw`) to `image`, the deployment's image,
-/// opened and checked (see [`VmImage`]). The link records which instance holds
-/// the disk; the VMM itself boots on the open image, not through the link.
+/// ending in `extension`, such as `.raw`) to `image`, the disk the VM boots on
+/// in place, opened and checked (see [`VmImage`]). The link records which
+/// instance holds the disk; the VMM itself boots on the open disk, not through
+/// the link.
 ///
 /// Fails with [`RuntimeError::DiskInUse`] while another instance's link points
 /// at the same disk, and with [`RuntimeError::ImageNotFound`] when the disk
-/// lies in the socket directory, where Ring keeps (and deletes) its own
-/// per-instance files.
+/// lies directly in the socket directory, where Ring keeps (and deletes) its
+/// own per-instance files. Boot volumes live below it, in `volumes/`.
 pub(crate) fn attach(
     image: &VmImage,
     instance_disk: &Path,
@@ -117,7 +118,7 @@ pub(crate) fn attach(
     }
     // Another instance's private copy lives there and goes with it.
     if let Ok(socket_dir) = std::fs::canonicalize(dir)
-        && target.starts_with(&socket_dir)
+        && target.parent() == Some(socket_dir.as_path())
     {
         return Err(RuntimeError::ImageNotFound(format!(
             "{}: a persistent disk cannot be in Ring's socket directory '{}'",

@@ -77,9 +77,6 @@ pub(crate) fn router(state: AppState) -> Router {
         // Exec is long-lived like logs, so it belongs here rather than under
         // the 10s timeout that wraps the ordinary API routes.
         .routes(routes!(action::deployment::exec::exec))
-        // Copying a base image can take longer than the ordinary API timeout.
-        .routes(routes!(action::disk::list, action::disk::create))
-        .routes(routes!(action::disk::resize, action::disk::delete))
         .route_layer(from_fn_with_state(state.clone(), auth_middleware));
 
     // All other routes: protected + 10s timeout.
@@ -618,7 +615,7 @@ pub(crate) mod tests {
         let document = served_openapi().await;
         let paths = document["paths"].as_object().unwrap();
         assert!(paths.contains_key("/deployments/{id}"));
-        assert_eq!(paths.len(), 33);
+        assert_eq!(paths.len(), 31);
         // Public routes opt out of the global bearer requirement.
         assert_eq!(paths["/login"]["post"]["security"], serde_json::json!([{}]));
         assert!(paths["/deployments"]["post"].get("security").is_none());
