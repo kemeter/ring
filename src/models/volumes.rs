@@ -115,6 +115,21 @@ pub(crate) async fn find_all(
     q.fetch_all(pool).await
 }
 
+/// The volume `name` of `namespace`, if it is registered.
+pub(crate) async fn find_by_name(
+    pool: &SqlitePool,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Volume>, sqlx::Error> {
+    sqlx::query_as::<_, Volume>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM volumes WHERE namespace = ? AND name = ?"
+    )))
+    .bind(namespace)
+    .bind(name)
+    .fetch_optional(pool)
+    .await
+}
+
 pub(crate) async fn delete(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
     let result = sqlx::query("DELETE FROM volumes WHERE id = ?")
         .bind(id)

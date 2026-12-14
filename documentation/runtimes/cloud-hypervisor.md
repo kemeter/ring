@@ -160,17 +160,17 @@ A VM with a network (Firecracker always, Cloud Hypervisor when it publishes port
 allow_unisolated_guests = true   # under this runtime's [server.runtime.*] table
 ```
 
-## Persistent disk
+## Boot volume
 
-Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.persistent_disk: true`: the VM boots on `image` itself, and Ring never copies or deletes it.
+Each instance boots on a private copy of `image`, removed with the instance. To keep what the guest writes across crashes, redeploys and a scale to zero, set `config.boot_volume`: the VM boots on that `block` volume of its namespace, which its first boot fills with a copy of `image`.
 
 ```yaml
-image: /var/lib/ring/disks/db.raw
+image: /var/lib/ring/images/ubuntu-24.04.raw
 config:
-  persistent_disk: true
+  boot_volume: db-root
 ```
 
-One VM uses the disk at a time, so the deployment keeps one replica and is recreated rather than rolled on a redeploy. See [`persistent_disk`](/documentation/reference/manifest#persistent_disk-keep-a-vms-disk).
+One VM uses the volume at a time, so the deployment keeps one replica and is recreated rather than rolled on a redeploy. See [`boot_volume`](/documentation/reference/manifest#boot_volume-keep-a-vms-disk).
 
 ## Environment variables (cloud-init)
 

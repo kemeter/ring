@@ -65,8 +65,6 @@ pub(crate) const KNOWN_SCOPES: &[&str] = &[
     "configs:write",
     "namespaces:read",
     "namespaces:write",
-    "disks:read",
-    "disks:write",
     "volumes:read",
     "volumes:write",
     "users:read",

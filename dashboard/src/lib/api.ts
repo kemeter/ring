@@ -677,7 +677,7 @@ export interface VolumeInput {
   name: string;
   /** Bytes. */
   size?: number;
-  backend_type?: 'local' | 'directory';
+  backend_type?: 'local' | 'directory' | 'block';
   labels?: Record<string, string>;
 }
 

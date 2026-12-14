@@ -380,6 +380,7 @@ mod tests {
     ) -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: None,

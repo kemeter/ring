@@ -41,7 +41,7 @@ allowed_host_paths = ["/mnt/zerofs"]
 
 A `bind` volume whose source is one of these directories, or lies below one, is then allowed at every level.
 
-A VM boots on a copy of a host file, or on the file itself with `config.persistent_disk`, so below `privileged` its image must come from a directory the platform controls: otherwise a deployment could boot a copy of another namespace's disk. `[server.admission] allowed_image_paths` lists those directories, and the image's real path (links resolved) must lie below one. It is kept apart from `allowed_host_paths`, so allowing an image directory never lets a container bind it.
+A VM boots on a copy of a host file, private to the instance or in its `config.boot_volume`, so below `privileged` its image must come from a directory the platform controls: otherwise a deployment could boot a copy of another namespace's disk. `[server.admission] allowed_image_paths` lists those directories, and the image's real path (links resolved) must lie below one. It is kept apart from `allowed_host_paths`, so allowing an image directory never lets a container bind it.
 
 ```toml
 [server.admission]

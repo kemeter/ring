@@ -180,42 +180,6 @@ fn runs_on_the_host_kernel(runtime: &str) -> bool {
     matches!(runtime, "docker" | "podman" | "containerd")
 }
 
-/// Keep managed VM disks private to their configured namespace. The exact
-/// canonical path is checked again by the runtime when it opens the image.
-pub(crate) fn restrict_managed_disk(
-    admitted: AdmittedImage,
-    deployment: &Deployment,
-    root: Option<&Path>,
-) -> AdmittedImage {
-    if runs_on_the_host_kernel(&deployment.runtime) {
-        return admitted;
-    }
-    let Some(root) = root.and_then(|root| std::fs::canonicalize(root).ok()) else {
-        return admitted;
-    };
-    let image = Path::new(&deployment.image);
-    let canonical = std::fs::canonicalize(image);
-    let path = canonical.as_deref().unwrap_or(image);
-    let Ok(relative) = path.strip_prefix(root) else {
-        return admitted;
-    };
-    let mut parts = relative.components();
-    let belongs_to_namespace = parts
-        .next()
-        .is_some_and(|part| part.as_os_str() == deployment.namespace.as_str())
-        && parts.next().is_some()
-        && parts.next().is_none()
-        && path.extension().is_some_and(|extension| extension == "raw")
-        && path
-            .file_stem()
-            .is_some_and(|stem| !stem.as_encoded_bytes().starts_with(b"."));
-    if belongs_to_namespace && !matches!(admitted, AdmittedImage::Refused) {
-        AdmittedImage::At(path.to_path_buf())
-    } else {
-        AdmittedImage::Refused
-    }
-}
-
 /// Everything in `deployment` that `level` does not allow, empty when it is
 /// admitted. A bind volume whose source lies under one of `allowed_host_paths`
 /// is allowed at every level, and so is a VM whose image lies under one of
@@ -282,30 +246,20 @@ pub(crate) fn breaches(
         });
     }
 
-    // A VM boots on a host file: a private copy of it, or the file itself with
-    // a persistent disk. Either way the guest reads (and with a persistent
-    // disk writes) that file, so it must lie under the allowed image paths.
-    // Its real path is checked, so a link under an allowed path cannot lead
-    // elsewhere.
+    // A VM boots on a copy of a host file: a private one, or its boot volume
+    // filled from it. Either way the guest reads that file, so it must lie
+    // under the allowed image paths. Its real path is checked, so a link under
+    // an allowed path cannot lead elsewhere.
     if !runs_on_the_host_kernel(&deployment.runtime) {
         let real = std::fs::canonicalize(&deployment.image)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| deployment.image.clone());
         if !allowed_image_paths.iter().any(|prefix| prefix.holds(&real)) {
-            let what = if deployment
-                .config
-                .as_ref()
-                .is_some_and(|c| c.persistent_disk)
-            {
-                "boots on and writes a file of the host (persistent disk)"
-            } else {
-                "boots on a copy of a file of the host"
-            };
             breaches.push(Breach {
                 field: "image".to_string(),
                 code: "deployment.image.forbidden",
                 message: format!(
-                    "a VM {what}, which the {level} level of namespace '{}' allows only under the allowed image paths",
+                    "a VM boots on a copy of a file of the host, which the {level} level of namespace '{}' allows only under the allowed image paths",
                     deployment.namespace
                 ),
             });
@@ -348,6 +302,7 @@ mod tests {
     fn deployment() -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "dep-0001".to_string(),
             created_at: String::new(),
             updated_at: None,
@@ -510,65 +465,27 @@ mod tests {
             .collect()
     }
 
-    fn persistent_vm(image: &str) -> Deployment {
-        let mut d = Deployment {
+    fn vm(image: &str) -> Deployment {
+        Deployment {
             runtime: "cloud-hypervisor".to_string(),
             image: image.to_string(),
             ..deployment()
-        };
-        d.config = Some(crate::models::deployments::DeploymentConfig {
-            persistent_disk: true,
-            ..serde_json::from_str("{}").unwrap()
-        });
-        d
-    }
-
-    #[test]
-    fn a_persistent_disk_is_refused_outside_the_allowed_host_paths() {
-        let disks = allowed(&["/var/lib/ring/disks"]);
-        for level in [SecurityLevel::Baseline, SecurityLevel::Restricted] {
-            let found: Vec<_> = breaches(&persistent_vm("/etc/shadow"), level, &[], &disks)
-                .into_iter()
-                .map(|b| b.code)
-                .collect();
-            assert!(
-                found.contains(&"deployment.image.forbidden"),
-                "{level}: {found:?}"
-            );
-            assert!(
-                breaches(
-                    &persistent_vm("/var/lib/ring/disks/db.raw"),
-                    level,
-                    &[],
-                    &disks
-                )
-                .is_empty()
-            );
         }
-        assert!(
-            breaches(
-                &persistent_vm("/etc/shadow"),
-                SecurityLevel::Privileged,
-                &[],
-                &[]
-            )
-            .is_empty()
-        );
     }
 
     #[test]
     fn a_link_under_an_allowed_path_to_a_host_file_is_refused() {
-        let dir = std::env::temp_dir().join(format!("ring-pdisk-level-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("disks")).unwrap();
+        let dir = std::env::temp_dir().join(format!("ring-image-level-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("images")).unwrap();
         std::fs::write(dir.join("outside.raw"), b"host file").unwrap();
-        std::os::unix::fs::symlink(dir.join("outside.raw"), dir.join("disks/db.raw")).unwrap();
-        let disks = allowed(&[dir.join("disks").to_str().unwrap()]);
+        std::os::unix::fs::symlink(dir.join("outside.raw"), dir.join("images/db.raw")).unwrap();
+        let images = allowed(&[dir.join("images").to_str().unwrap()]);
 
         let found: Vec<_> = breaches(
-            &persistent_vm(dir.join("disks/db.raw").to_str().unwrap()),
+            &vm(dir.join("images/db.raw").to_str().unwrap()),
             SecurityLevel::Baseline,
             &[],
-            &disks,
+            &images,
         )
         .into_iter()
         .map(|b| b.code)

@@ -408,6 +408,7 @@ mod tests {
 
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.to_string(),
             created_at: Utc::now().to_string(),
             updated_at: None,

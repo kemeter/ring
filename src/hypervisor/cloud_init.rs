@@ -354,7 +354,7 @@ async fn build_ext4_cidata(
 }
 
 /// Whether a VM needs a cloud-init seed: when there is something to configure
-/// (environment, mounts, a static network), and always on a persistent disk,
+/// (environment, mounts, a static network), and always on a boot volume,
 /// where the files a previous boot wrote (`/etc/ring/env`, the profile script)
 /// are still there and must be rewritten, emptied if the manifest no longer
 /// sets anything, so a removed variable or secret does not live on.
@@ -369,7 +369,7 @@ pub(crate) fn seed_needed(
         || deployment
             .config
             .as_ref()
-            .is_some_and(|c| c.persistent_disk || c.cloud_init.is_some())
+            .is_some_and(|c| c.boot_volume.is_some() || c.cloud_init.is_some())
 }
 
 fn render_meta_data(instance_id: &str, hostname: Option<&str>) -> String {
@@ -395,7 +395,7 @@ const MANAGED_KEY_MARKER: &str = "ring-managed-key";
 /// up: removes the keys, sudo rules and service environment Ring gave a
 /// previous instance, so cloud-init then sets only the current ones. A key,
 /// user, sudo right or service removed from the deployment is revoked at the
-/// next boot of a persistent disk, while keys added by hand in the guest are
+/// next boot of a boot volume, while keys added by hand in the guest are
 /// left alone. Once per instance and not at every boot: cloud-init sets users
 /// and files up once per instance, so a reboot from inside the guest would
 /// otherwise lose them until the next instance.
@@ -879,16 +879,13 @@ mod tests {
     }
 
     #[test]
-    fn a_persistent_disk_is_always_seeded_so_removed_variables_are_cleared() {
+    fn a_boot_volume_is_always_seeded_so_removed_variables_are_cleared() {
         let plain = empty_deployment("plain");
         assert!(!seed_needed(&plain, false, false));
 
-        let mut persistent = empty_deployment("persistent");
-        persistent.config = Some(crate::models::deployments::DeploymentConfig {
-            persistent_disk: true,
-            ..serde_json::from_str("{}").unwrap()
-        });
-        assert!(seed_needed(&persistent, false, false));
+        let mut on_volume = empty_deployment("on-volume");
+        on_volume.config = Some(serde_json::from_str(r#"{"boot_volume": "guest"}"#).unwrap());
+        assert!(seed_needed(&on_volume, false, false));
 
         // Seeded with no variable, the env file is written empty.
         let yaml = render_user_data(&[], &[], &[], None);
@@ -898,6 +895,7 @@ mod tests {
     fn empty_deployment(id: &str) -> crate::models::deployments::Deployment {
         crate::models::deployments::Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: id.to_string(),
             created_at: String::new(),
             updated_at: None,

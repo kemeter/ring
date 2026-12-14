@@ -511,7 +511,7 @@ See [how-to: configure health checks](/documentation/how-to/configure-health-che
 
 Runtime-level configuration: image pull policy, registry credentials.
 
-> **Container runtimes, except `persistent_disk`, `cloud_init` and `environment_units`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `persistent_disk`, `cloud_init` and `environment_units` are their only fields.
+> **Container runtimes, except `boot_volume`, `cloud_init` and `environment_units`.** Every other field of `config` is consumed by the container runtimes (Docker, Podman, containerd). On Cloud Hypervisor and Firecracker there is no image to pull, and the disk image at `image:` is read from the local filesystem; `boot_volume`, `cloud_init` and `environment_units` are their only fields.
 
 ```yaml
 config:
@@ -533,7 +533,7 @@ config:
 | `user.privileged` | Boolean. If `true`, the container is started with `HostConfig.Privileged = true`. Default `false`. Refused unless the namespace's [security level](/documentation/concepts/namespace-security-levels) is `privileged`. |
 | `stop_timeout` | Seconds an instance is given to exit after the stop signal before it is killed. Default: the runtime's own (10s). Docker, Podman and containerd. See below. |
 | `restart_interval` | Age after which Ring replaces an instance, one at a time, e.g. `24h` or `1h30m`. At least `5m`, at most `365d`. Workers on `docker`, `podman` and `containerd`. See below. |
-| `persistent_disk` | `true` to boot the VM on `image` itself instead of a private copy, and keep it when the instance goes. One instance at a time. `cloud-hypervisor` and `firecracker`. See below. |
+| `boot_volume` | The `block` volume the VM boots on instead of a private copy of `image`, filled from `image` on the first boot and kept when the instance goes. One instance at a time. `cloud-hypervisor` and `firecracker`. See below. |
 | `cloud_init` | Hostname, SSH keys, users and a cloud-config of your own for the guest. `cloud-hypervisor` and `firecracker`. See below. |
 | `environment_units` | The guest's systemd services that get `environment`, e.g. `["app.service"]`. At most 32. `cloud-hypervisor` and `firecracker`. See below. |
 
@@ -559,23 +559,24 @@ Two limits are enforced at apply time:
 - It must be shorter than the scheduler's apply timeout (`RING_APPLY_TIMEOUT`, 300s by default). An apply that times out is abandoned, and Ring would move on to the replacement while the old instance is still shutting down.
 - It is refused on runtimes that do not carry a per-instance grace period (cloud-hypervisor, firecracker), rather than accepted and ignored.
 
-### `persistent_disk`: keep a VM's disk
+### `boot_volume`: keep a VM's disk
 
-A VM normally boots on a private copy of `image`, made when the instance starts and removed with it: whatever the guest wrote is gone after a crash, a redeploy or a scale to zero. With `persistent_disk`, the VM boots on `image` itself, so its writes land in that file and stay there.
+A VM normally boots on a private copy of `image`, made when the instance starts and removed with it: whatever the guest wrote is gone after a crash, a redeploy or a scale to zero. With `boot_volume`, the VM boots on a `block` volume of its namespace instead, so its writes land in the volume and stay there.
 
 ```yaml
 deployments:
   db:
     runtime: cloud-hypervisor
-    image: /var/lib/ring/disks/db.raw
+    image: /var/lib/ring/images/ubuntu-24.04.raw
     config:
-      persistent_disk: true
+      boot_volume: db-root
 ```
 
-- Ring never copies or deletes the disk. Removing an instance or the deployment leaves it in place; deleting it is up to you.
-- One VM uses a disk at a time. `replicas` must be `1` and `autoscale` is refused. Another VM deployment on the same disk is refused, whether it would boot on it or copy it, since a copy taken while a VM writes the disk is inconsistent; the disk is recognised through any path, hard link or device name. A redeploy replaces the running VM instead of rolling, also when it turns `persistent_disk` off (the old VM stops before the new one boots, a brief downtime, with a `force_replace` event naming the reason). An instance that would start while another still holds the disk waits for it (`disk_in_use`), without using up its restart attempts.
-- `image` can be a regular file or a block device (a zvol, an LVM volume), outside Ring's `socket_dir`. On Firecracker it must be an ext4 image: a squashfs is read-only and is refused.
-- Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), the disk's real path must lie under `[server.admission] allowed_image_paths`, as for any VM image.
+- The first boot fills the volume with a copy of `image`, grown to the volume's `size` when it declares one (`POST /volumes` with `"backend_type": "block"`). A volume no one created is registered on first use and keeps the size of the image. Later boots find the volume as the guest left it and never read `image` again.
+- The volume is a file of the runtime's `socket_dir`, at `block-volumes/<namespace>/<name>.raw` (`.ext4` on Firecracker), apart from the named volumes a VM mounts. Removing an instance or the deployment leaves it in place; `DELETE /volumes/{id}` deletes it, once no VM boots on it.
+- One VM uses a volume at a time. `replicas` must be `1` and `autoscale` is refused. Another deployment of the namespace booting on the same volume is refused. A redeploy replaces the running VM instead of rolling, also when it drops `boot_volume` (the old VM stops before the new one boots, a brief downtime, with a `force_replace` event naming the reason). An instance that would start while another still holds the volume waits for it (`disk_in_use`), without using up its restart attempts.
+- The name is a volume name of at most 200 characters, and a volume of that name must be a `block` volume. A start waits while the volume cannot be read, rather than fill it at a size it may not have. On Firecracker `image` must be an ext4 image: a squashfs is read-only and is refused.
+- Below the `privileged` [security level](/documentation/concepts/namespace-security-levels), `image` must lie under `[server.admission] allowed_image_paths`, as for any VM image.
 - The environment is rewritten at every boot, so a variable removed from the manifest is removed from the guest too.
 - `environment` and volumes still work: cloud-init runs at each boot from its own disk.
 
@@ -591,7 +592,7 @@ deployments:
     name: db
     namespace: default
     runtime: cloud-hypervisor
-    image: /var/lib/ring/disks/db.raw
+    image: /var/lib/ring/images/ubuntu-24.04.raw
     ports:
       - published: 2222
         target: 22
@@ -620,7 +621,7 @@ deployments:
 - Keys are checked to be real public keys (the type they declare is the one they encode), and all the keys of a deployment add up to at most 256 KiB.
 - Removing a key, a user or `sudo` revokes it at the next boot of a new instance: once per instance, before cloud-init sets the current keys and sudo rules, Ring has it remove the ones Ring gave before (they carry `ring-managed-key` at the end of their comment) and `/etc/sudoers.d/90-cloud-init-users`. Keys added by hand in the guest are left alone. A removed user's account stays, with a locked password and no Ring key.
 - The guest needs cloud-init, which every standard cloud image ships. On Firecracker, set `cidata_format = "vfat"` under `[server.runtime.firecracker]` for a stock cloud-init to read the seed, and a squashfs image boots without cloud-init, so `cloud_init` is refused there.
-- The settings apply at every boot of a new instance; with a [`persistent_disk`](#persistent_disk-keep-a-vms-disk), that is every start.
+- The settings apply at every boot of a new instance; with a [`boot_volume`](#boot_volume-keep-a-vms-disk), that is every start.
 - Publish port 22 to reach the guest over SSH from the host's network.
 
 ### `environment_units`: the services that get the environment

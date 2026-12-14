@@ -1095,6 +1095,7 @@ mod tests {
     fn worker() -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "d1".to_string(),
             created_at: chrono::Utc::now().to_string(),
             updated_at: None,

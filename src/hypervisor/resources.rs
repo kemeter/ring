@@ -264,6 +264,7 @@ mod tests {
     fn bare_deployment() -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "dep-0001".to_string(),
             created_at: String::new(),
             updated_at: None,

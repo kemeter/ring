@@ -1261,7 +1261,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });
@@ -1284,7 +1285,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });
@@ -1354,7 +1356,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: Some(120),
             restart_interval: None,
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });
@@ -1373,7 +1376,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });
@@ -1397,7 +1401,8 @@ mod tests {
             image_pull_secret: None,
             stop_timeout: None,
             restart_interval: None,
-            persistent_disk: false,
+            boot_volume: None,
+            persistent_disk: None,
             cloud_init: None,
             environment_units: Vec::new(),
         });

@@ -478,8 +478,16 @@ impl FirecrackerLifecycle {
         }
         // Opened once and checked against what admission allowed: everything
         // below reads the image through this open file, never by its path
-        // again (see `VmImage`).
-        let image = VmImage::open(&deployment.image, &deployment.admitted_image)?;
+        // again (see `VmImage`). A VM with a boot volume opens the volume
+        // instead, once the cheap checks below passed: its image is only read
+        // to fill a new volume.
+        let image = match deployment.boot_volume() {
+            None => Some(VmImage::open(
+                &deployment.image,
+                &deployment.admitted_image,
+            )?),
+            Some(_) => None,
+        };
 
         // Admission control before the rootfs copy and the VM boot. A microVM
         // reserves its whole memory at boot, so an over-ask dies on an opaque
@@ -498,10 +506,15 @@ impl FirecrackerLifecycle {
         // instance and removed with it.
         let rootfs_rw = self.rootfs_path(instance_id);
 
-        let persistent = deployment
-            .config
-            .as_ref()
-            .is_some_and(|c| c.persistent_disk);
+        let (image, on_volume) = match image {
+            Some(image) => (image, false),
+            None => {
+                let socket_dir = Path::new(&self.config.socket_dir);
+                let volume =
+                    crate::hypervisor::boot_volume::open(deployment, socket_dir, ".ext4").await?;
+                (volume, true)
+            }
+        };
         let squashfs = image.is_squashfs().map_err(|e| {
             RuntimeError::InstanceCreationFailed(format!(
                 "cannot read the header of '{}': {}",
@@ -520,10 +533,10 @@ impl FirecrackerLifecycle {
                 deployment.image
             )));
         }
-        if persistent && squashfs {
+        if on_volume && squashfs {
             return Err(RuntimeError::InstanceCreationFailed(format!(
-                "'{}' is a read-only squashfs image and cannot be a persistent disk: use an ext4 image",
-                deployment.image
+                "boot volume '{}' holds a read-only squashfs image and cannot be booted on: fill it from an ext4 image",
+                deployment.boot_volume().unwrap_or_default()
             )));
         }
         let initrd = if squashfs {
@@ -549,9 +562,9 @@ impl FirecrackerLifecycle {
                 )));
             }
             Some(initrd)
-        } else if persistent {
-            // The VM boots on the image itself, through a link that teardown
-            // removes without touching the disk.
+        } else if on_volume {
+            // The VM boots on its volume, through a link that teardown removes
+            // without touching the volume.
             crate::hypervisor::persistent_disk::attach(&image, Path::new(&rootfs_rw), ".ext4")?;
             None
         } else {
@@ -560,9 +573,9 @@ impl FirecrackerLifecycle {
             image.copy_to(Path::new(&rootfs_rw)).await?;
             None
         };
-        // A VM booting on the image itself (a squashfs lower layer, a
-        // persistent disk) gets it open, and opens nothing by its path.
-        let boots_on_image = squashfs || persistent;
+        // A VM booting on the disk itself (a squashfs lower layer, a boot
+        // volume) gets it open, and opens nothing by its path.
+        let boots_on_image = squashfs || on_volume;
         let inherited = image.inherited_path();
         let rootfs = match &initrd {
             Some(initrd) => RootDisks::Overlay {
@@ -570,7 +583,7 @@ impl FirecrackerLifecycle {
                 upper: &rootfs_rw,
                 initrd,
             },
-            None if persistent => RootDisks::Copy { rootfs: &inherited },
+            None if on_volume => RootDisks::Copy { rootfs: &inherited },
             None => RootDisks::Copy { rootfs: &rootfs_rw },
         };
 
@@ -1898,6 +1911,17 @@ impl InstanceDriver for FirecrackerLifecycle {
 
 #[async_trait]
 impl RuntimeLifecycle for FirecrackerLifecycle {
+    /// The disk of a `block` volume, which VMs boot on. A named volume's
+    /// ext4 image is left in place, as it always was.
+    async fn remove_volume(
+        &self,
+        name: &str,
+        namespace: &str,
+    ) -> Result<crate::hypervisor::lifecycle_trait::VolumeRemoval, String> {
+        let socket_dir = Path::new(&self.config.socket_dir);
+        crate::hypervisor::boot_volume::remove(socket_dir, namespace, name, ".ext4")
+    }
+
     async fn list_instances(&self, deployment_id: String, status: &str) -> Vec<String> {
         let ids = self.started_instances(&deployment_id);
         match fc_liveness_for_status(status) {
@@ -2751,6 +2775,7 @@ mod tests {
     fn job_deployment(status: DeploymentStatus) -> Deployment {
         Deployment {
             admitted_image: Default::default(),
+            boot_volume_size: None,
             id: "job1234-5678".to_string(),
             created_at: String::new(),
             updated_at: None,
