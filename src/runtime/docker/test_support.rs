@@ -22,9 +22,13 @@ pub(crate) async fn daemon() -> Option<Docker> {
 /// image is usable, so a runner without network skips rather than fails on
 /// something these tests are not about.
 pub(crate) async fn ensure_image(docker: &Docker) -> bool {
-    use bollard::query_parameters::CreateImageOptionsBuilder;
+    use bollard::query_parameters::{CreateImageOptionsBuilder, InspectImageOptions};
 
-    if docker.inspect_image(TEST_IMAGE).await.is_ok() {
+    if docker
+        .inspect_image(TEST_IMAGE, None::<InspectImageOptions>)
+        .await
+        .is_ok()
+    {
         return true;
     }
 
@@ -40,7 +44,10 @@ pub(crate) async fn ensure_image(docker: &Docker) -> bool {
         }
     }
 
-    docker.inspect_image(TEST_IMAGE).await.is_ok()
+    docker
+        .inspect_image(TEST_IMAGE, None::<InspectImageOptions>)
+        .await
+        .is_ok()
 }
 
 /// Start a plain container, optionally labelled as Ring-managed, and

@@ -125,7 +125,8 @@ fn liveness(state: Option<&ContainerSummaryStateEnum>) -> Option<bool> {
         | ContainerSummaryStateEnum::PAUSED => Some(true),
         ContainerSummaryStateEnum::EXITED
         | ContainerSummaryStateEnum::DEAD
-        | ContainerSummaryStateEnum::CREATED => Some(false),
+        | ContainerSummaryStateEnum::CREATED
+        | ContainerSummaryStateEnum::STOPPED => Some(false),
         ContainerSummaryStateEnum::STOPPING
         | ContainerSummaryStateEnum::REMOVING
         | ContainerSummaryStateEnum::EMPTY => None,
