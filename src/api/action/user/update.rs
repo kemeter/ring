@@ -29,6 +29,7 @@ use validator::Validate;
     responses(
         (status = 200, description = "Updated"),
         (status = 404, description = "Not found"),
+        (status = 500, description = "The user could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn update(
@@ -94,9 +95,17 @@ pub(crate) async fn update(
 
     // Scope (`users:write`) is enforced centrally by the auth middleware; the
     // self/admin authorization above is an additional, finer-grained check.
-    let mut user = match users_model::find(&pool, &id).await.ok().flatten() {
-        Some(user) => user,
-        None => return Err((StatusCode::NOT_FOUND, "User not found").into_response()),
+    let mut user = match users_model::find(&pool, &id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "User not found").into_response()),
+        Err(e) => {
+            error!("Failed to find user {}: {}", id, e);
+            return Err(problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to read the user",
+            ));
+        }
     };
 
     if let Some(username) = input.username {
@@ -853,5 +862,35 @@ mod tests {
             .await;
 
         assert_eq!(response.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A 500 answered as a problem, the way every list endpoint answers one.
+    fn assert_problem_500(response: &axum_test::TestResponse) {
+        response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+    }
+
+    /// A user row the database cannot read back is a failure, not a missing
+    /// user.
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_a_404() {
+        let app = crate::api::testing::TestApp::admin().await;
+        sqlx::query("UPDATE user SET created_at = x'00' WHERE id = ?")
+            .bind(JOHN_ID)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+
+        assert_problem_500(
+            &app.put(&format!("/users/{JOHN_ID}"))
+                .json(&json!({ "role": "operator" }))
+                .await,
+        );
     }
 }

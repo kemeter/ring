@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use crate::api::auth::{Auth, AuthSource, require_namespace};
 use crate::api::server::{Db, RuntimeMap};
-use crate::hypervisor::lifecycle_trait::Log;
+use crate::api::validation::problem_response;
 use crate::models::deployments;
 
 /// Scope string used to bind a stream ticket to a specific deployment's log
@@ -85,6 +85,7 @@ fn parse_since(since: &str) -> Option<i32> {
             (String = "text/event-stream"),
         )),
         (status = 404, description = "Not found"),
+        (status = 500, description = "The deployment could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn logs(
@@ -149,8 +150,15 @@ pub(crate) async fn logs(
                 Json(logs).into_response()
             }
         }
-        Ok(None) => Json(Vec::<Log>::new()).into_response(),
-        Err(_) => Json(Vec::<Log>::new()).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("Failed to find deployment {}: {}", id, e);
+            problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to read the deployment",
+            )
+        }
     }
 }
 
@@ -197,5 +205,37 @@ mod tests {
             .unwrap()
             .timestamp() as i32;
         assert_eq!(result.unwrap(), expected);
+    }
+
+    /// A 500 answered as a problem, the way every list endpoint answers one.
+    fn assert_problem_500(response: &axum_test::TestResponse) {
+        response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_empty_logs() {
+        let app = crate::api::testing::TestApp::admin().await;
+        sqlx::query("ALTER TABLE deployment RENAME TO deployment_gone")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+
+        assert_problem_500(&app.get("/deployments/any/logs").await);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_deployment_is_a_404_not_empty_logs() {
+        let app = crate::api::testing::TestApp::admin().await;
+
+        app.get("/deployments/unknown/logs")
+            .await
+            .assert_status(axum::http::StatusCode::NOT_FOUND);
     }
 }
