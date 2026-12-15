@@ -15,8 +15,9 @@ use bollard::{
         PortBinding,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectNetworkOptionsBuilder,
-        RemoveContainerOptionsBuilder, StartContainerOptionsBuilder, StopContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectImageOptions,
+        InspectNetworkOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptionsBuilder,
+        StopContainerOptionsBuilder,
     },
 };
 use futures::StreamExt;
@@ -222,7 +223,9 @@ async fn image_digest(
 
     let image_name = image_config.full_ref();
     if prefer_local_cache(policy, &image_config.reference, image_config.auth.is_some())
-        && let Ok(inspect) = docker.inspect_image(&image_name).await
+        && let Ok(inspect) = docker
+            .inspect_image(&image_name, None::<InspectImageOptions>)
+            .await
     {
         debug!("Docker image {} served from local cache", image_name);
         return Ok(extract_digest(&inspect.repo_digests, &image_config.name));
@@ -268,7 +271,10 @@ async fn pull_image(
     let prefer_cache = prefer_local_cache(policy, &image_config.reference, has_auth);
 
     if prefer_cache {
-        if let Ok(inspect) = docker.inspect_image(&image_name).await {
+        if let Ok(inspect) = docker
+            .inspect_image(&image_name, None::<InspectImageOptions>)
+            .await
+        {
             // Nominal path when no registry is configured: the locally
             // present image is authoritative. Not a degraded mode.
             debug!("Docker image {} served from local cache", image_name);
@@ -327,7 +333,10 @@ async fn pull_image(
         }
     }
 
-    match docker.inspect_image(&image_name).await {
+    match docker
+        .inspect_image(&image_name, None::<InspectImageOptions>)
+        .await
+    {
         Ok(inspect) => {
             info!("Docker successfully pulled image {}", image_name);
             Ok(extract_digest(&inspect.repo_digests, &repo))
@@ -568,7 +577,10 @@ pub(crate) async fn create_container(
             // and has no way to tell whether the registry is unreachable or
             // the policy itself blocked the pull.
             let image_name = image_config.full_ref();
-            match docker.inspect_image(&image_name).await {
+            match docker
+                .inspect_image(&image_name, None::<InspectImageOptions>)
+                .await
+            {
                 Ok(inspect) => {
                     deployment.image_digest =
                         extract_digest(&inspect.repo_digests, &image_config.name);
