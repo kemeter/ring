@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A Cloud Hypervisor or Firecracker job could run again after finishing: when the scheduler failed to store its `completed` or `failed` status, it removed the job's VM anyway, and the next cycle, still reading the job as progressing and seeing no instance, started a new one. The VM is now kept until the status is stored
+- `GET /namespaces`, `GET /namespaces/{id}/audit` and `GET /deployments/{id}/logs` answered a database failure with an empty list, which read as "nothing there". They now answer a `500` problem. `GET /deployments/{id}/logs` also answers `404` for a deployment that does not exist, as documented, instead of an empty list, and `PUT /users/{id}` answers a database failure with a `500` instead of a `404`
 - `ring config inspect --namespace` was accepted and ignored: it inspected the config of the id given, whatever its namespace
 - The CLI encodes the values it puts in a list request: a namespace, status or reason holding `#`, `&` or `+` used to cut the query short, add a parameter or turn into a space, so `ring deployment list --namespace 'prod#old' --status failed` listed every status. `ring apply` looked its configs up the same way. `ring namespace audit --limit` takes a number only
 - `ring server` without a subcommand shows its help. It used to fall back to `start` and panic while reading `--dashboard`, an option only `start` declares. `ring server start` is unchanged

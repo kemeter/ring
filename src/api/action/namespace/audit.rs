@@ -5,7 +5,9 @@ use serde::Deserialize;
 
 use crate::api::dto::audit::AuditOutput;
 use crate::api::server::Db;
+use crate::api::validation::problem_response;
 use crate::models::audit_log;
+use axum::http::StatusCode;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct AuditQuery {
@@ -29,6 +31,7 @@ pub(crate) struct AuditQuery {
     ),
     responses(
         (status = 200, description = "Most recent first", body = Vec<crate::api::dto::audit::AuditOutput>),
+        (status = 500, description = "The audit log could not be read", body = crate::api::validation::Problem, content_type = "application/problem+json"),
     ),
 )]
 pub(crate) async fn audit(
@@ -40,7 +43,11 @@ pub(crate) async fn audit(
         Ok(entries) => entries,
         Err(e) => {
             error!("Failed to read audit log for namespace '{}': {}", name, e);
-            return Json(Vec::<AuditOutput>::new()).into_response();
+            return problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "failed to read the audit log",
+            );
         }
     };
 
@@ -118,5 +125,28 @@ mod tests {
 
         assert_eq!(response.status_code(), StatusCode::OK);
         assert!(response.json::<Vec<AuditOutput>>().is_empty());
+    }
+
+    /// A 500 answered as a problem, the way every list endpoint answers one.
+    fn assert_problem_500(response: &axum_test::TestResponse) {
+        response.assert_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .header("content-type")
+                .to_str()
+                .unwrap()
+                .starts_with("application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_database_failure_is_a_500_not_an_empty_trail() {
+        let app = crate::api::testing::TestApp::admin().await;
+        sqlx::query("ALTER TABLE audit_log RENAME TO audit_log_gone")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+
+        assert_problem_500(&app.get("/namespaces/default/audit").await);
     }
 }

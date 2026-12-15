@@ -448,6 +448,8 @@ When `follow=true`, the response is an SSE stream (`Content-Type: text/event-str
 
 This route is mounted without the 10-second API timeout so streams can stay open.
 
+**Errors:** `404 Not Found` if the deployment doesn't exist.
+
 ### `GET /deployments/{id}/exec`
 
 Open an interactive exec session over a **WebSocket**. Requires `[server.exec]
