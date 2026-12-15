@@ -859,9 +859,12 @@ fn format_age(age: Duration) -> String {
 /// `updated_at` keeps the time of the last change rather than of the last
 /// cycle. Skipping loses nothing: the only other writer of these columns marks
 /// the deployment deleted, and the write would have been refused then.
-async fn write_back(pool: &SqlitePool, old: &Snapshot, deployment: &Deployment) {
+///
+/// False when the write failed: the database still holds what the cycle
+/// started from, not what it decided.
+async fn write_back(pool: &SqlitePool, old: &Snapshot, deployment: &Deployment) -> bool {
     if deployment.stored() == old.stored {
-        return;
+        return true;
     }
     match deployments::update(pool, deployment).await {
         Ok(true) => publish_status_change(pool, old, deployment).await,
@@ -869,21 +872,29 @@ async fn write_back(pool: &SqlitePool, old: &Snapshot, deployment: &Deployment) 
             "Deployment {} was deleted during the scheduler cycle, its {} status was not stored",
             deployment.id, deployment.status
         ),
-        Err(e) => error!("Failed to update deployment {}: {}", deployment.id, e),
+        Err(e) => {
+            error!("Failed to update deployment {}: {}", deployment.id, e);
+            return false;
+        }
     }
+    true
 }
 
 /// Store the pass, then retire the instances of a job it finished. Retired
 /// first, a crash before the write would leave nothing saying the job ran, and
 /// it would run again on restart; this way the worst a crash leaves is a
-/// finished job's instance still on the host.
+/// finished job's instance still on the host. A write that failed retires
+/// nothing either: the instance keeps being reported ended, and the next
+/// cycle finishes the job again.
 async fn write_back_then_retire(
     pool: &SqlitePool,
     old: &Snapshot,
     deployment: &mut Deployment,
     runtime: &dyn RuntimeLifecycle,
 ) {
-    write_back(pool, old, deployment).await;
+    if !write_back(pool, old, deployment).await {
+        return;
+    }
     for instance_id in std::mem::take(&mut deployment.pending_retire) {
         runtime.retire_instance(&instance_id).await;
     }
@@ -3195,6 +3206,41 @@ mod tests {
         assert_eq!(stored.status, DeploymentStatus::Completed);
         assert_eq!(*retired.lock().unwrap(), ["vm-1"]);
         assert!(deployment.pending_retire.is_empty());
+    }
+
+    /// A finished job whose `Completed` could not be stored keeps its
+    /// instance. Retired, a VM runtime would remove it, and the next cycle,
+    /// reading the deployment still progressing and seeing no instance, would
+    /// run the job again. Kept, it is reported ended again, and the next cycle
+    /// stores the completion then retires it.
+    #[tokio::test]
+    async fn a_finished_job_whose_completion_was_not_stored_keeps_its_instance() {
+        use crate::hypervisor::mock::MockRuntime;
+
+        let pool = new_test_pool().await;
+        let mut deployment = child_with_health_checks("job1", vec![]);
+        deployment.set_status(DeploymentStatus::Progressing);
+        deployments::create(&pool, &deployment).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER refuse_update BEFORE UPDATE ON deployment \
+             BEGIN SELECT RAISE(ABORT, 'injected'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        deployment.set_status(DeploymentStatus::Completed);
+        deployment.pending_retire = vec!["vm-1".to_string()];
+        let runtime = MockRuntime::healthy();
+        let retired = runtime.retired_log();
+
+        write_back_then_retire(&pool, &progressing(&deployment), &mut deployment, &runtime).await;
+
+        let stored = deployments::find(&pool, "job1").await.unwrap().unwrap();
+        assert_eq!(stored.status, DeploymentStatus::Progressing);
+        assert!(
+            retired.lock().unwrap().is_empty(),
+            "the instance was retired with its completion unstored"
+        );
     }
 
     /// A runtime that cannot list the parent's instances must not make a
