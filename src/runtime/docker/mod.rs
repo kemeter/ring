@@ -139,18 +139,25 @@ impl From<bollard::errors::Error> for RuntimeError {
 /// `connect`/`connect_with_host` merely build a bollard client — they succeed
 /// even when no daemon is listening, because the socket connection is lazy.
 /// That makes them unsuitable for a best-effort "is Docker available?" gate at
-/// startup: we'd register a runtime that 500s on the first deployment. A
-/// `ping()` round-trip is the cheapest call that proves the daemon is up and
-/// speaking the API, so it gates registering the runtime.
+/// startup: we'd register a runtime that 500s on the first deployment.
+///
+/// The check is a version negotiation rather than a plain `ping()`: the client
+/// is built pinned to bollard's latest API version, which goes into every
+/// request path, and a daemon older than that (or Podman's compat API) rejects
+/// it with a 400. The negotiation probe is sent unversioned, so it reaches any
+/// daemon, proves it answers, and downgrades the client to what it supports.
+/// Clone the returned client rather than building another one, or the clone
+/// loses the negotiated version.
 pub(crate) async fn connect_and_verify(host: &str) -> Result<Docker, RuntimeError> {
-    let docker = connect_with_host(host)?;
-    docker.ping().await.map_err(|e| {
-        RuntimeError::Other(format!(
-            "Docker daemon at {} did not respond to ping: {}",
-            host, e
-        ))
-    })?;
-    Ok(docker)
+    connect_with_host(host)?
+        .negotiate_version()
+        .await
+        .map_err(|e| {
+            RuntimeError::Other(format!(
+                "Docker daemon at {} did not answer the version negotiation: {}",
+                host, e
+            ))
+        })
 }
 
 pub(crate) fn connect_with_host(host: &str) -> Result<Docker, RuntimeError> {

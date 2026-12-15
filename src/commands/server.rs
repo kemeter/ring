@@ -132,9 +132,10 @@ pub(crate) async fn execute(
     // (runtime name, reason) for every enabled runtime that failed to come up.
     let mut runtime_failures: Vec<(String, String)> = Vec::new();
 
-    // Docker: enabled in config → verify the daemon answers a `ping()` (client
-    // construction alone is lazy and always succeeds, so it can't gate this).
-    // Keep a second client for the event listener, only when Docker is on.
+    // Docker: enabled in config → verify the daemon answers a version
+    // negotiation (client construction alone is lazy and always succeeds, so it
+    // can't gate this). The event listener gets a clone of the negotiated
+    // client, only when Docker is on.
     let docker_for_events = if configuration.server.runtime.docker.enabled {
         let host = configuration.server.runtime.docker.host.clone();
         let host_auth = HostAuthSettings {
@@ -156,6 +157,7 @@ pub(crate) async fn execute(
                     configuration.server.runtime.docker.max_log_files,
                 )
                 .await;
+                let events = docker.clone();
                 runtimes_map.insert(
                     "docker".to_string(),
                     Arc::new(
@@ -163,7 +165,7 @@ pub(crate) async fn execute(
                             .with_log_rotation(log_rotation),
                     ),
                 );
-                docker::connect_with_host(&host).ok()
+                Some(events)
             }
             Err(e) => {
                 warn!("Docker runtime enabled but unreachable, will retry: {}", e);
@@ -196,7 +198,8 @@ pub(crate) async fn execute(
         None
     };
 
-    // Podman: enabled in config → verify the daemon answers a `ping()` over its
+    // Podman: enabled in config → verify the daemon answers a version
+    // negotiation over its
     // Docker-compatible API. Podman speaks the same wire protocol, so we reuse
     // `DockerLifecycle` (no PodmanLifecycle) and register it under the "podman"
     // key. No event listener yet: Podman's event stream only flows while
